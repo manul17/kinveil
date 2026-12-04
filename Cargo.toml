@@ -28,7 +28,7 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 ctrlc = { version = "3", features = ["termination"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 flate2 = "1"
 ipnet = { version = "2", features = ["serde"] }
 rand = "0.10"
