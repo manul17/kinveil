@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.toml text eol=lf
+*.snap text eol=lf
+*.enc binary

@@ -10,29 +10,30 @@ use crate::state::IntOrRange;
 
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../config.example.toml");
 
-pub const DEFAULT_AWG_DNS_SERVERS: [Ipv4Addr; 2] =
+const DEFAULT_AWG_DNS_SERVERS: [Ipv4Addr; 2] =
     [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
-pub const DEFAULT_XRAY_DNS_SERVERS: [&str; 2] = [
+const DEFAULT_XRAY_DNS_SERVERS: [&str; 2] = [
     "https+local://1.1.1.1/dns-query",
     "https+local://1.0.0.1/dns-query",
 ];
-pub const DEFAULT_DOH_URL: &str = "https://1.1.1.1/dns-query";
-pub const DEFAULT_DNS_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-pub const DEFAULT_AWG_SUBNET_CIDR: &str = "10.8.0.0/16";
-pub const DEFAULT_VLESS_PORT: u16 = 8443;
-pub const DEFAULT_HYSTERIA2_PORT: u16 = 443;
-pub const DEFAULT_MASQUERADE_URL: &str = "https://www.cloudflare.com";
-pub const DEFAULT_AWG_PORT: u16 = 7443;
-pub const DEFAULT_SSH_FORWARDING_PORT: u16 = 2222;
-pub const DEFAULT_TRAFFIC_RETENTION_DAYS: u32 = 90;
-pub const DEFAULT_UPDATE_INTERVAL_HOURS: u32 = 12;
-pub const DEFAULT_FIREWALL_UPDATE_INTERVAL_HOURS: u32 = 24;
-pub const DEFAULT_IPV4_COUNTRY_URL: &str =
+const DEFAULT_DOH_URL: &str = "https://1.1.1.1/dns-query";
+const DEFAULT_DNS_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+const DEFAULT_AWG_SUBNET_CIDR: &str = "10.8.0.0/16";
+const DEFAULT_VLESS_PORT: u16 = 8443;
+const DEFAULT_HYSTERIA2_PORT: u16 = 443;
+const DEFAULT_MASQUERADE_URL: &str = "https://www.cloudflare.com";
+const DEFAULT_AWG_PORT: u16 = 7443;
+const DEFAULT_SSH_FORWARDING_PORT: u16 = 2222;
+const DEFAULT_TRAFFIC_RETENTION_DAYS: u32 = 90;
+const DEFAULT_UPDATE_INTERVAL_HOURS: u32 = 12;
+const DEFAULT_PROFILE_TITLE: &str = "Kinveil";
+const DEFAULT_FIREWALL_UPDATE_INTERVAL_HOURS: u32 = 24;
+const DEFAULT_IPV4_COUNTRY_URL: &str =
     "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv4-aggregated.txt";
-pub const DEFAULT_IPV6_COUNTRY_URL: &str =
+const DEFAULT_IPV6_COUNTRY_URL: &str =
     "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv6-aggregated.txt";
 
-pub fn default_awg_subnet() -> Ipv4Net {
+fn default_awg_subnet() -> Ipv4Net {
     DEFAULT_AWG_SUBNET_CIDR
         .parse()
         .expect("valid default AWG subnet")
@@ -43,8 +44,6 @@ pub fn default_awg_subnet() -> Ipv4Net {
 pub struct FirewallAutoUpdateSettings {
     pub enabled: bool,
     pub interval_hours: u32,
-    pub ipv4_country_url: String,
-    pub ipv6_country_url: String,
 }
 
 impl Default for FirewallAutoUpdateSettings {
@@ -52,8 +51,6 @@ impl Default for FirewallAutoUpdateSettings {
         Self {
             enabled: true,
             interval_hours: DEFAULT_FIREWALL_UPDATE_INTERVAL_HOURS,
-            ipv4_country_url: DEFAULT_IPV4_COUNTRY_URL.to_owned(),
-            ipv6_country_url: DEFAULT_IPV6_COUNTRY_URL.to_owned(),
         }
     }
 }
@@ -83,6 +80,8 @@ pub struct FirewallSettings {
     pub block_countries: Vec<String>,
     pub block_cidrs: Vec<String>,
     pub block_ip_lists: Vec<String>,
+    pub ipv4_country_url: String,
+    pub ipv6_country_url: String,
     pub auto_update: FirewallAutoUpdateSettings,
     pub xray: FirewallXraySettings,
 }
@@ -94,6 +93,8 @@ impl Default for FirewallSettings {
             block_countries: Vec::new(),
             block_cidrs: Vec::new(),
             block_ip_lists: Vec::new(),
+            ipv4_country_url: DEFAULT_IPV4_COUNTRY_URL.to_owned(),
+            ipv6_country_url: DEFAULT_IPV6_COUNTRY_URL.to_owned(),
             auto_update: FirewallAutoUpdateSettings::default(),
             xray: FirewallXraySettings::default(),
         }
@@ -205,7 +206,7 @@ impl SubscriptionRoutingSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct SubscriptionSettings {
     pub update_interval_hours: u32,
-    pub profile_title: Option<String>,
+    pub profile_title: String,
     pub routing: SubscriptionRoutingSettings,
 }
 
@@ -213,7 +214,7 @@ impl Default for SubscriptionSettings {
     fn default() -> Self {
         Self {
             update_interval_hours: DEFAULT_UPDATE_INTERVAL_HOURS,
-            profile_title: None,
+            profile_title: DEFAULT_PROFILE_TITLE.to_owned(),
             routing: SubscriptionRoutingSettings::default(),
         }
     }
@@ -466,45 +467,44 @@ impl Default for TrafficSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SysctlSettings {
-    pub udp_rmem_max: u64,
-    pub udp_wmem_max: u64,
-    pub udp_rmem_default: u64,
-    pub udp_wmem_default: u64,
+    pub rmem_max: u32,
+    pub wmem_max: u32,
+    pub rmem_default: u32,
+    pub wmem_default: u32,
 }
 
 impl Default for SysctlSettings {
     fn default() -> Self {
         Self {
-            udp_rmem_max: 16_777_216,
-            udp_wmem_max: 16_777_216,
-            udp_rmem_default: 4_194_304,
-            udp_wmem_default: 4_194_304,
+            rmem_max: 16_777_216,
+            wmem_max: 16_777_216,
+            rmem_default: 4_194_304,
+            wmem_default: 4_194_304,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPin {
+    pub url: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ArtifactSettings {
-    pub xray_zip_url: Option<String>,
-    pub xray_zip_sha256: Option<String>,
-    pub geoip_url: Option<String>,
-    pub geoip_sha256: Option<String>,
-    pub geosite_url: Option<String>,
-    pub geosite_sha256: Option<String>,
-    pub amneziawg_url: Option<String>,
-    pub amneziawg_sha256: Option<String>,
+    pub xray_zip: Option<ArtifactPin>,
+    pub geoip: Option<ArtifactPin>,
+    pub geosite: Option<ArtifactPin>,
+    pub amneziawg: Option<ArtifactPin>,
 }
 
 impl ArtifactSettings {
     pub fn has_overrides(&self) -> bool {
-        self.xray_zip_url.is_some()
-            || self.xray_zip_sha256.is_some()
-            || self.geoip_url.is_some()
-            || self.geoip_sha256.is_some()
-            || self.geosite_url.is_some()
-            || self.geosite_sha256.is_some()
-            || self.amneziawg_url.is_some()
-            || self.amneziawg_sha256.is_some()
+        self.xray_zip.is_some()
+            || self.geoip.is_some()
+            || self.geosite.is_some()
+            || self.amneziawg.is_some()
     }
 }

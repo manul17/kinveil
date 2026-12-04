@@ -17,11 +17,11 @@ if [ ! -d /run/systemd/system ]; then
     exit 1
 fi
 
-# Anti-lockout guard: verify the active SSH session's local port matches admin_ssh.port.
+# Anti-lockout guard: verify the active SSH session's local port matches ssh.port.
 if [ -n "${SSH_CONNECTION:-}" ]; then
     CURRENT_SSH_PORT="$(printf '%s' "$SSH_CONNECTION" | awk '{print $4}')"
     if [ -n "$CURRENT_SSH_PORT" ] && [ "$CURRENT_SSH_PORT" != "$ADMIN_SSH_PORT" ]; then
-        echo "Refusing firewall apply: SSH session connected on port $CURRENT_SSH_PORT, expected admin_ssh.port=$ADMIN_SSH_PORT" >&2
+        echo "Refusing firewall apply: SSH session connected on port $CURRENT_SSH_PORT, expected ssh.port=$ADMIN_SSH_PORT" >&2
         exit 1
     fi
 fi
@@ -527,11 +527,14 @@ if [ -f "$STAGE/files/etc/systemd/resolved.conf.d/90-kinveil.conf" ] && systemct
     fi
 fi
 
+ADMIN_SSH_HOME=""
+if [ -f "$STAGE/meta/sync-admin-key.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$STAGE/meta/sync-admin-key.sh"
+    sync_admin_user_authorized_keys "${ADMIN_SSH_USER:-}" "$STAGE/meta/admin-authorized-key.pub" "$STAGE/meta/admin-previous-key.pub"
+fi
+
 if [ -f "$STAGE/files/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf" ] && grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
-    ADMIN_SSH_HOME=""
-    if [ -n "${ADMIN_SSH_USER:-}" ]; then
-        ADMIN_SSH_HOME="$(getent passwd "$ADMIN_SSH_USER" 2>/dev/null | cut -d: -f6 || true)"
-    fi
     if [ -n "$ADMIN_SSH_HOME" ] && [ -s "$ADMIN_SSH_HOME/.ssh/authorized_keys" ]; then
         if install_if_changed "$STAGE/files/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf" /etc/ssh/sshd_config.d/0-00-kinveil-admin.conf 0644; then
             install -d -m 0755 -o root -g root /run/sshd

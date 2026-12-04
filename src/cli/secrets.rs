@@ -1,12 +1,12 @@
 //! Passphrase and confirmation input helpers.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs::File;
-use std::io::{self, BufRead as _, BufReader, IsTerminal as _, Write as _};
-use std::process::Command;
+use std::io::{self, IsTerminal as _, Write as _};
 
 use anyhow::{Context, Result, anyhow, bail};
 use zeroize::Zeroizing;
+
+use crate::platform;
 
 pub(crate) fn validate_new_passphrase(pass: &str) -> Result<()> {
     if pass.chars().count() < 12 {
@@ -42,13 +42,7 @@ pub(crate) struct SecretReader {
 }
 
 fn read_passphrase_from_command(cmd: &str) -> Result<Zeroizing<String>> {
-    let out = Command::new("sh")
-        .args(["-c", cmd])
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("DYLD_INSERT_LIBRARIES")
-        .output()
-        .context("failed to execute KINVEIL_PASSPHRASE_COMMAND")?;
+    let out = platform::run_passphrase_command(cmd)?;
     if !out.status.success() {
         bail!(
             "KINVEIL_PASSPHRASE_COMMAND failed ({}): {}",
@@ -91,23 +85,7 @@ impl SecretReader {
         if fd_num < 0 {
             bail!("KINVEIL_PASSPHRASE_FD must be non-negative");
         }
-        let file = File::open(format!("/proc/self/fd/{fd_num}"))
-            .or_else(|_| File::open(format!("/dev/fd/{fd_num}")))
-            .context("failed to read from KINVEIL_PASSPHRASE_FD")?;
-        let mut reader = BufReader::new(file);
-        let mut lines = VecDeque::new();
-        loop {
-            let mut buf = Zeroizing::new(String::new());
-            let n = reader.read_line(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let trimmed_len = buf.trim_end_matches(['\r', '\n']).len();
-            buf.truncate(trimmed_len);
-            if !buf.is_empty() {
-                lines.push_back(buf);
-            }
-        }
+        let lines = platform::read_passphrase_fd_lines(fd_num)?;
         if lines.is_empty() {
             bail!("KINVEIL_PASSPHRASE_FD provided no secret lines");
         }

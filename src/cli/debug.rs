@@ -2,10 +2,9 @@
 
 use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
@@ -13,6 +12,7 @@ use tar::Archive;
 
 use crate::deploy::artifacts::RuntimeArtifacts;
 use crate::deploy::remote::{BundleOptions, build_disabled_server_bundle, build_server_bundle};
+use crate::platform;
 use crate::render::ResolvedFirewallLists;
 use crate::render::amneziawg::render_client_ini;
 use crate::render::caddy::compile_subscription_routing;
@@ -20,28 +20,8 @@ use crate::render::firewall::render_nftables;
 use crate::render::subscriptions::{SubVariant, render_subscription_body};
 use crate::validate::{validate_server_id, validate_state, validate_user_name};
 
-use super::config::open_private_new_file;
 use super::load_locked_state;
 use super::secrets::SecretReader;
-
-fn create_dir_private_recursive(target: &Path) -> Result<()> {
-    let mut missing = Vec::new();
-    let mut cur = target;
-    while fs::symlink_metadata(cur).is_err() {
-        missing.push(cur);
-        cur = cur
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| anyhow!("invalid output path {}", target.display()))?;
-    }
-    for dir in missing.into_iter().rev() {
-        fs::create_dir(dir)
-            .with_context(|| format!("failed to create directory {}", dir.display()))?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed to chmod 0700 {}", dir.display()))?;
-    }
-    Ok(())
-}
 
 fn verify_debug_render_dest(dir: &Path, allow_non_tmpfs: bool) -> Result<()> {
     if dir.exists() || fs::symlink_metadata(dir).is_ok() {
@@ -55,7 +35,7 @@ fn verify_debug_render_dest(dir: &Path, allow_non_tmpfs: bool) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let shm = super::config::ensure_shm_tmpfs()?;
+        let shm = platform::ensure_shm_tmpfs()?;
         let abs = if dir.is_absolute() {
             dir.to_path_buf()
         } else {
@@ -111,9 +91,9 @@ fn write_secret_file(root: &Path, rel: &Path, data: &[u8]) -> Result<()> {
         }
     }
     if let Some(parent) = dest.parent() {
-        create_dir_private_recursive(parent)?;
+        platform::create_private_subdir_all(parent)?;
     }
-    let mut f = open_private_new_file(&dest, 0o600)
+    let mut f = platform::open_private_new_file(&dest, 0o600)
         .with_context(|| format!("failed to write secret render file {}", dest.display()))?;
     f.write_all(data)?;
     f.flush()?;
@@ -130,18 +110,9 @@ pub(crate) fn cmd_debug_render(
     let (_lock, _pass, state) = load_locked_state(state_path, secrets)?;
     validate_state(&state)?;
 
-    create_dir_private_recursive(dir)?;
+    platform::create_private_dir_all(dir)?;
 
-    let dummy_artifacts = RuntimeArtifacts {
-        xray_bytes: Vec::new(),
-        xray_sha256: String::new(),
-        geoip_bytes: Vec::new(),
-        geoip_sha256: String::new(),
-        geosite_bytes: Vec::new(),
-        geosite_sha256: String::new(),
-        awg_bytes: Vec::new(),
-        awg_sha256: String::new(),
-    };
+    let dummy_artifacts = RuntimeArtifacts::default();
     let sample_dns = [
         "1.1.1.1".parse().expect("valid static IPv4"),
         "2606:4700:4700::1111".parse().expect("valid static IPv6"),
@@ -157,8 +128,7 @@ pub(crate) fn cmd_debug_render(
     let empty_lists = ResolvedFirewallLists::default();
     for server in &state.servers {
         validate_server_id(&server.id)?;
-        let is_sub = state.is_subscription_server(&server.id);
-        let eff = server.effective_config(&state.settings, is_sub);
+        let eff = state.effective_server_config(server);
         let bundle = if server.enabled {
             build_server_bundle(
                 &state,
@@ -218,11 +188,7 @@ pub(crate) fn cmd_debug_render(
     let enabled_vpn_servers: Vec<_> = state
         .servers
         .iter()
-        .filter(|s| {
-            s.enabled
-                && s.effective_config(&state.settings, false)
-                    .has_any_vpn_protocol
-        })
+        .filter(|s| s.enabled && state.effective_server_config(s).has_any_vpn_protocol)
         .collect();
 
     for (user_name, user) in state.enabled_users_by_uid() {
@@ -247,7 +213,7 @@ pub(crate) fn cmd_debug_render(
             write_secret_file(&sub_dir, Path::new("throne.txt"), &throne_body)?;
 
             for srv in &enabled_vpn_servers {
-                if srv.effective_config(&state.settings, false).has_amneziawg {
+                if state.effective_server_config(srv).has_amneziawg {
                     let ini = render_client_ini(&state, srv, user)?;
                     write_secret_file(
                         &sub_dir,
@@ -259,8 +225,8 @@ pub(crate) fn cmd_debug_render(
         }
     }
 
-    let compiled_routing = compile_subscription_routing(&state.settings.subscription.routing)?;
-    if state.settings.subscription.routing.is_active() {
+    let compiled_routing = compile_subscription_routing(&state.settings().subscription.routing)?;
+    if state.settings().subscription.routing.is_active() {
         let routing_dir = dir.join("subscriptions").join("_routing");
         if let Some(ref link) = compiled_routing.happ_header {
             write_secret_file(

@@ -2,15 +2,13 @@ use anyhow::Result;
 
 use crate::state::{Server, State};
 
-pub fn render_sshd_config(state: &State, server: &Server) -> Result<String> {
-    let port = server
-        .effective_config(&state.settings, false)
-        .ssh_forwarding_port;
+pub fn render_sshd_config(state: &State, server: &Server) -> String {
+    let port = state.effective_server_config(server).ssh_forwarding_port;
     let mut listen_lines = String::from("ListenAddress 0.0.0.0\n");
     if server.public_ipv6.is_some() {
         listen_lines.push_str("ListenAddress ::\n");
     }
-    Ok(format!(
+    format!(
         r#"Port {port}
 {listen_lines}HostKey /etc/kinveil/ssh/host_ed25519
 PidFile /run/kinveil-ssh.pid
@@ -40,7 +38,7 @@ ClientAliveInterval 30
 ClientAliveCountMax 3
 LogLevel ERROR
 "#
-    ))
+    )
 }
 
 pub fn render_authorized_keys(state: &State) -> Result<Vec<(String, String)>> {

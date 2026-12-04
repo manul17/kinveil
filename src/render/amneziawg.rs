@@ -21,14 +21,14 @@ pub fn render_client_ini(state: &State, server: &Server, user: &User) -> Result<
         .vpn
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("server {} lacks vpn configuration", server.id))?;
-    let awg_cfg = &state.settings.amneziawg;
-    let dns_servers = &state.settings.dns.amneziawg_servers;
+    let awg_cfg = &state.settings().amneziawg;
+    let dns_servers = &state.settings().dns.amneziawg_servers;
     if dns_servers.is_empty() {
         bail!("dns.amneziawg_servers must not be empty");
     }
 
-    let address = state.settings.awg_user_cidr(user.uid)?;
-    let eff = server.effective_config(&state.settings, false);
+    let address = state.settings().awg_user_cidr(user.uid)?;
+    let eff = state.effective_server_config(server);
     let obf = eff
         .awg_obfuscation
         .as_ref()
@@ -125,12 +125,12 @@ pub fn render_client_ini(state: &State, server: &Server, user: &User) -> Result<
             "HeaderProtectionKey = {}",
             obf.header_protection_key.as_str()
         ),
-        format!("ContentPaddingAddition = {}", obf.content_padding_addition),
-        format!("RekeyAfterTime = {}", awg_cfg.rekey_after_time),
-        format!("RekeyTimeout = {}", awg_cfg.rekey_timeout),
-        format!("RejectAfterTime = {}", awg_cfg.reject_after_time),
-        format!("KeepaliveTimeout = {}", awg_cfg.keepalive_timeout),
-        format!("MaxHandshakeAttempts = {}", awg_cfg.max_handshake_attempts),
+        format!("ContentPaddingAddition = {cpa_s}"),
+        format!("RekeyAfterTime = {rekey_after_s}"),
+        format!("RekeyTimeout = {rekey_timeout_s}"),
+        format!("RejectAfterTime = {reject_after_s}"),
+        format!("KeepaliveTimeout = {keepalive_s}"),
+        format!("MaxHandshakeAttempts = {max_handshake_s}"),
         format!(
             "RandomTrailers = {}",
             if awg_cfg.random_trailers { "on" } else { "off" }
@@ -156,10 +156,10 @@ pub fn render_server_uapi(state: &State, server: &Server) -> Result<String> {
         .vpn
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("server {} lacks vpn configuration", server.id))?;
-    let awg_cfg = &state.settings.amneziawg;
+    let awg_cfg = &state.settings().amneziawg;
 
     let priv_hex = base64_key_to_hex(vpn.amneziawg.private_key.as_str())?;
-    let eff = server.effective_config(&state.settings, false);
+    let eff = state.effective_server_config(server);
     let obf = eff
         .awg_obfuscation
         .as_ref()
@@ -213,7 +213,7 @@ pub fn render_server_uapi(state: &State, server: &Server) -> Result<String> {
         let peer_pub = user.amneziawg_public_key()?;
         let peer_hex = base64_key_to_hex(&peer_pub)?;
         let psk_hex = base64_key_to_hex(user.amneziawg.preshared_key.as_str())?;
-        let peer_cidr = state.settings.awg_user_cidr(user.uid)?;
+        let peer_cidr = state.settings().awg_user_cidr(user.uid)?;
         lines.push(format!("public_key={peer_hex}"));
         lines.push(format!("preshared_key={psk_hex}"));
         lines.push("replace_allowed_ips=true".to_owned());
@@ -226,8 +226,8 @@ pub fn render_server_uapi(state: &State, server: &Server) -> Result<String> {
 }
 
 pub fn render_apply_script(state: &State) -> Result<String> {
-    let server_cidr = state.settings.awg_server_interface_cidr()?;
-    let mtu = state.settings.amneziawg.mtu;
+    let server_cidr = state.settings().awg_server_interface_cidr()?;
+    let mtu = state.settings().amneziawg.mtu;
     let body = include_str!("../deploy/scripts/apply_uapi.sh");
     Ok(format!(
         "#!/usr/bin/env bash\nset -euo pipefail\nSERVER_CIDR=\"{server_cidr}\"\nAWG_MTU={mtu}\n\n{body}"

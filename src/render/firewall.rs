@@ -22,8 +22,8 @@ pub fn render_admin_sshd_dropin(port: u16) -> String {
 }
 
 pub fn render_sysctl(state: &State, server: &Server) -> String {
-    let s = &state.settings.sysctl;
-    let eff = server.effective_config(&state.settings, false);
+    let s = &state.settings().sysctl;
+    let eff = state.effective_server_config(server);
     let ip_forward = u8::from(server.enabled && eff.has_amneziawg);
     format!(
         r#"net.core.rmem_max = {rmem_max}
@@ -32,10 +32,10 @@ net.core.rmem_default = {rmem_default}
 net.core.wmem_default = {wmem_default}
 net.ipv4.ip_forward = {ip_forward}
 "#,
-        rmem_max = s.udp_rmem_max,
-        wmem_max = s.udp_wmem_max,
-        rmem_default = s.udp_rmem_default,
-        wmem_default = s.udp_wmem_default,
+        rmem_max = s.rmem_max,
+        wmem_max = s.wmem_max,
+        rmem_default = s.rmem_default,
+        wmem_default = s.wmem_default,
         ip_forward = ip_forward,
     )
 }
@@ -219,7 +219,7 @@ pub fn render_nft_egress_fragment(
 pub fn collect_awg_traffic_users(state: &State) -> Result<Vec<(u32, Ipv4Addr)>> {
     let mut users = Vec::new();
     for (_, user) in state.enabled_users_by_uid() {
-        let cidr = state.settings.awg_user_cidr(user.uid)?;
+        let cidr = state.settings().awg_user_cidr(user.uid)?;
         let ip_str = cidr.strip_suffix("/32").unwrap_or(&cidr);
         let ip: Ipv4Addr = ip_str.parse().map_err(|_| {
             anyhow::anyhow!("invalid AmneziaWG address '{ip_str}' for uid {}", user.uid)
@@ -349,11 +349,7 @@ fn render_nftables_inner(
     );
     out.push_str("        ip protocol icmp accept\n");
     out.push_str("        meta l4proto ipv6-icmp accept\n");
-    let _ = writeln!(
-        out,
-        "        tcp dport {} accept",
-        server.admin_ssh.port.get()
-    );
+    let _ = writeln!(out, "        tcp dport {} accept", server.ssh.port.get());
 
     if server.enabled {
         if eff.has_vless {
@@ -379,7 +375,7 @@ fn render_nftables_inner(
     }
 
     if server.enabled && eff.has_amneziawg {
-        let awg_net = state.settings.validated_awg_subnet()?;
+        let awg_net = state.settings().validated_awg_subnet()?;
         out.push_str("    chain forward {\n");
         out.push_str("        type filter hook forward priority filter; policy drop;\n");
         out.push_str(
@@ -428,9 +424,9 @@ pub fn render_nftables(
     dns_resolvers: &[IpAddr],
     lists: &ResolvedFirewallLists,
 ) -> Result<String> {
-    let eff = server.effective_config(&state.settings, state.is_subscription_server(&server.id));
+    let eff = state.effective_server_config(server);
     let blocked_sets = if server.enabled && eff.has_any_vpn_protocol {
-        Some(render_nft_blocked_sets(&state.settings.firewall, lists)?)
+        Some(render_nft_blocked_sets(&state.settings().firewall, lists)?)
     } else {
         None
     };
@@ -492,7 +488,7 @@ pub fn render_nftables(
 /// Render `/etc/nftables.conf` for target Debian hosts where `/etc/kinveil/nft-blocked.nft`,
 /// `/etc/kinveil/nft-egress.nft`, and optional `/etc/kinveil/nft-traffic.nft` are included.
 pub fn render_nftables_for_host(state: &State, server: &Server) -> Result<String> {
-    let eff = server.effective_config(&state.settings, state.is_subscription_server(&server.id));
+    let eff = state.effective_server_config(server);
     let blocked_sets = (server.enabled && eff.has_any_vpn_protocol)
         .then_some("    include \"/etc/kinveil/nft-blocked.nft\"\n");
     let need_egress = server.enabled && (eff.has_xray || eff.has_ssh_forwarding);
@@ -509,8 +505,8 @@ pub fn render_firewall_update_urls(fw: &FirewallSettings) -> Result<String> {
         let cc = normalize_country_code(raw_cc, "firewall.block_countries")?;
         if !seen_countries.contains(&cc) {
             seen_countries.push(cc.clone());
-            urls.push(fw.auto_update.ipv4_country_url.replace("{cc}", &cc));
-            urls.push(fw.auto_update.ipv6_country_url.replace("{cc}", &cc));
+            urls.push(fw.ipv4_country_url.replace("{cc}", &cc));
+            urls.push(fw.ipv6_country_url.replace("{cc}", &cc));
         }
     }
     for raw_url in &fw.block_ip_lists {

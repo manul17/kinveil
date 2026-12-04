@@ -1,10 +1,10 @@
 # Admin Guide
 
-Operational Day-1 and Day-2 runbook for provisioning, tuning, inspecting, and maintaining a `kinveil` fleet from Linux or macOS. (See [README.md](../README.md) for initial Quickstart and [config.example.toml](../config.example.toml) for every commented TOML key.)
+Operational Day-1 and Day-2 runbook for provisioning, tuning, inspecting, and maintaining a `kinveil` fleet from Linux, macOS, or Windows. (See [README.md](../README.md) for initial Quickstart and [config.example.toml](../config.example.toml) for every commented TOML key.)
 
 ## 1. Prerequisites
 
-- **Workstation:** `kinveil` binary, OpenSSH (`ssh`), and optional `KINVEIL_PASSPHRASE_COMMAND` (see [Section 8](#8-environment-variables-artifact-overrides--automation)). Neither Go nor `git` is needed in normal use because bundled/prebuilt `xray` and `amneziawg-go` binaries are SHA-256-verified.
+- **Workstation:** `kinveil` binary, OpenSSH (`ssh`, built into Windows 10/11), and optional `KINVEIL_PASSPHRASE_COMMAND` (see [Section 8](#8-environment-variables-artifact-overrides--automation)). Neither Go nor `git` is needed in normal use because bundled/prebuilt `xray` and `amneziawg-go` binaries are SHA-256-verified.
 - **Target VPS nodes:** Dedicated **Debian 12 or Debian 13 (`x86_64`)** with KVM (`/dev/net/tun` required for AmneziaWG) and key-based SSH login as `root` (or passwordless `sudo`). Enable Debian `unattended-upgrades` on each VPS for OS security patches.
 
 > [!WARNING]
@@ -49,7 +49,7 @@ Clients fetch profiles from `https://<domain>/<base-path><user-token>` and refre
 
   ```bash
   kinveil subscription cloudflare set --zone-id <CLOUDFLARE_ZONE_ID>   # prompts securely for API token
-  kinveil subscription cloudflare update --ttl 300                    # updates TTL/zone without re-entering token
+  kinveil subscription cloudflare update --ttl 300 [--rotate-token]   # updates TTL/zone, or prompts for new token
   kinveil subscription cloudflare clear                               # revert to manual DNS
   ```
 
@@ -87,20 +87,29 @@ VLESS REALITY relays unauthenticated probes on the VLESS port to `--vless-target
 
 ## 5. Inventory, Inspection & Emergency Export
 
-### Servers
+### Servers & Admin SSH Key
+
+`kinveil init` generates a vault-wide Ed25519 admin SSH key inside `state.enc` (or pass `--ssh-key <path>` to import an existing unencrypted Ed25519 key). `kinveil deploy` additively ensures this key is present in the admin user's `~/.ssh/authorized_keys` (on both enabled and disabled servers, preserving your other keys) and uses ephemeral zeroed-on-drop key files with `ssh -F none -o ControlMaster=no -o ControlPath=none` so local `~/.ssh/config` settings cannot interfere—making `state.enc` + passphrase portable across any workstation.
 
 ```bash
+kinveil admin-key show [--public-only]            # inspect or copy the vault admin SSH public key
+kinveil admin-key import <path> [-y]              # import an existing unencrypted Ed25519 key into state.enc
+kinveil admin-key export                          # print raw OpenSSH private key PEM to stdout
+kinveil admin-key rotate [-y]                     # generate a fresh key (refuses if a prior rotation is unpruned)
+kinveil admin-key prune [-y]                      # drop the previous key after `kinveil deploy` succeeds on all servers
+
 kinveil server list
 kinveil server show <id>                          # shows effective sources, host FP, Hysteria2 cert expiry, public keys
-kinveil server add <ip> --label "NL Node" --roles vpn --protocols vless,hysteria2 --vless-sni www.microsoft.com --ssh-key ~/.ssh/id_kinveil
-kinveil server update <id> --rename nl1 --ssh-key ~/.ssh/new_key   # or --clear-ssh-key / --clear-vless-sni / --clear-vless-target / --clear-vless-xhttp-host / --clear-note
+kinveil server add <ip> --label "NL Node" --roles vpn --protocols vless,hysteria2 --vless-sni www.microsoft.com
+kinveil server update <id> --rename nl1           # or --clear-ssh-host / --clear-vless-sni / --clear-vless-target / --clear-vless-xhttp-host / --clear-note
 kinveil server update <id> --protocols hysteria2,ssh-forwarding    # override config.toml protocol defaults (or --clear-protocols)
 kinveil server update <id> --traffic              # enable per-server traffic accounting (--no-traffic disables & wipes)
 kinveil server rotate <id> --all                  # or --vless / --hysteria2 / --amneziawg / --ssh-forwarding
-kinveil server disable <id1> <id2>                # or enable / remove [--wipe] [-y]
+kinveil server ssh <id> [--ssh-key <path>] [-- <command>...]  # interactive admin SSH shell or remote command
+kinveil server disable <id1> <id2>                # or enable / remove [--wipe] [--ssh-key <path>] [-y]
 ```
 
-On first SSH connection (or when `--ssh-host` / `--ssh-port` changes), `kinveil` reads `~/.ssh/known_hosts` or prompts you to trust the scanned host key (`--ssh-host-key "ssh-ed25519 AAAA..."` skips prompting).
+If an existing VPS only has an older local SSH key, pass `--ssh-key <path>` transiently once (`kinveil deploy --ssh-key <path>`, or `kinveil deploy --server <id> --ssh-key <path>` when bootstrapping one server in a multi-server fleet); `deploy` authenticates with that key and authorizes the vault admin key automatically so future runs need no local SSH keys. During `server add` (or `server update` when `--ssh-host` / `--ssh-port` changes), `kinveil` checks `~/.ssh/known_hosts` (Unix) or `%USERPROFILE%\.ssh\known_hosts` (Windows) and otherwise scans the host via `ssh-keyscan` and prompts you to confirm the fingerprint (`--ssh-host-key "ssh-ed25519 AAAA..."` skips prompting). Note that `admin-key rotate` and `admin-key import` refuse to overwrite an already-pending previous key until you run `kinveil deploy` and `kinveil admin-key prune` to prevent fleet lockouts.
 
 ### Users
 
@@ -124,7 +133,7 @@ kinveil user export alice --format amneziawg [--server <id>]  # raw AmneziaWG .c
 kinveil user export alice --format ssh [--server <id>]        # OpenSSH key, known_hosts entry, and `ssh -N -D 1080` command
 ```
 
-Destructive commands (`user remove`, `server remove`, `config --reset`, `restore`, `deploy --takeover`) prompt interactively unless `--yes` (`-y`) is supplied.
+Destructive or state-disrupting commands (`user remove`, `server remove`, `server update` when removing the `vpn` role, `admin-key rotate`, `admin-key import` on a non-empty fleet, `admin-key prune`, `config --reset`, `restore`, `deploy --takeover`) prompt interactively unless `--yes` (`-y`) is supplied.
 
 ### Traffic Accounting (Opt-In)
 
@@ -168,7 +177,8 @@ To replace a throttled/retired VPS without changing client subscription links:
 | Xray (`kinveil-xray.service`) | `/etc/kinveil/xray.json`, `/etc/kinveil/tls/hysteria.{crt,key}` | Unprivileged system user `kinveil` (`nologin`), `CAP_NET_BIND_SERVICE`, `ProtectSystem=strict`. |
 | AmneziaWG (`kinveil-awg.service`) | `/etc/kinveil/awg/{uapi.conf,apply-uapi.sh}`, interface `kv0` | Userspace `amneziawg-go` with `RandomTrailers`, `DisableCookies`, and `/run/amneziawg` (`0700`). |
 | SSH fwd (`kinveil-ssh.service`) | `/etc/kinveil/ssh/{sshd_config,host_ed25519,authorized_keys/vpnssh*}` | Forwarding-only (`[ssh_forwarding].enabled = false` by default), `AllowTcpForwarding local`, `ForceCommand /usr/sbin/nologin`, per-user `vpnssh<uid>`. |
-| Host hardening | `/etc/systemd/resolved.conf.d/90-kinveil.conf`, `/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf` | Disables LLMNR (`5355`) + opportunistic DoT; locks admin `sshd` to `Port` + key-only auth when `authorized_keys` is present. |
+| Admin SSH key | `<admin_home>/.ssh/authorized_keys` | Additively installs the vault admin public key and removes rotated-out previous vault keys; all non-kinveil keys stay untouched. |
+| Host hardening | `/etc/systemd/resolved.conf.d/90-kinveil.conf`, `/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf` | Disables LLMNR & mDNS, enables opportunistic DoT; locks admin `sshd` to `Port` + key-only auth when `authorized_keys` is present. |
 | Subscriptions (`caddy.service`) | `/etc/caddy/Caddyfile`, `/var/lib/kinveil/sub` (`0710` `root:caddy`) | `admin off`, `protocols h1 h2`, `0640` static files, `404` on unknown tokens. |
 | Kernel & firewall | `/etc/nftables.conf`, `/etc/kinveil/nft-{blocked,egress}.nft`, `/etc/kinveil/firewall/*`, `/usr/local/lib/kinveil/firewall/update-firewall.sh`, `kinveil-firewall-update.{service,timer}`, `/etc/sysctl.d/9{0,1}-kinveil*.conf` | `table inet kinveil` (`input`/`forward` drop, `kv0` MSS clamp + isolation, `@egress_blocked_{v4,v6}` enforced across all 4 protocols, `output` SSRF guard for `kinveil` + `@vpnssh_users`, optional atomic timer updates, BBR + UDP buffers). |
 | Traffic (`kinveil-traffic.timer`) | `/etc/kinveil/traffic/{config.env,users.conf}`, `/etc/kinveil/nft-traffic.nft`, `/usr/local/lib/kinveil/traffic/snapshot-traffic.sh`, `/var/lib/kinveil/traffic/YYYY-MM-DD.tsv` (`0700`), `kinveil-traffic{.service,.timer,-flush.service}` | Strictly opt-in per server (`--traffic`). Snapshots Xray `StatsService` (`/run/kinveil-xray/api.sock`), `nftables` `kv0`/`vpnssh` counters, and public NIC bytes into root-only UID-keyed daily UTC TSVs; wiped on `--no-traffic`, `disable`, or `--wipe`. |
@@ -180,18 +190,18 @@ To replace a throttled/retired VPS without changing client subscription links:
 All fleet policy lives in a single commented TOML document stored encrypted inside `state.enc`:
 
 ```bash
-kinveil config                    # opens ONLY config.toml in /dev/shm under $EDITOR (no keys exposed)
+kinveil config                    # opens ONLY config.toml in $EDITOR (RAM-backed /dev/shm on Linux, private temp dir on macOS/Windows; no keys exposed)
 kinveil config --print            # print verbatim TOML with comments
 kinveil config --file my.toml     # validate and replace config.toml
 kinveil config --reset [--yes]    # restore built-in commented defaults
 ```
 
-- **Kernel egress firewall & dynamic blocklists (`[firewall]`, `[firewall.auto_update]`):** `block_private_networks`, `block_countries`, `block_cidrs`, and `block_ip_lists` compile into `/etc/kinveil/nft-blocked.nft` (`@egress_blocked_v4` / `@egress_blocked_v6`) inside `table inet kinveil`, enforcing egress blocks in the Linux kernel across **all four VPN protocols** (`vless`, `hysteria2`, `amneziawg`, and `ssh-forwarding`) while `ct direction reply accept` allows clients in blocked countries to connect to the server. When `[firewall.auto_update].enabled = true` and country or URL IP lists are configured, `kinveil-firewall-update.timer` refreshes and atomically reloads `nftables` sets hitlessly without restarting VPN daemons.
+- **Kernel egress firewall & dynamic blocklists (`[firewall]`, `[firewall.auto_update]`):** `block_private_networks`, `block_countries`, `block_cidrs`, `block_ip_lists`, and optional `ipv4_country_url` / `ipv6_country_url` templates compile into `/etc/kinveil/nft-blocked.nft` (`@egress_blocked_v4` / `@egress_blocked_v6`) inside `table inet kinveil`, enforcing egress blocks in the Linux kernel across **all four VPN protocols** (`vless`, `hysteria2`, `amneziawg`, and `ssh-forwarding`) while `ct direction reply accept` allows clients in blocked countries to connect to the server. When `[firewall.auto_update].enabled = true` and country or URL IP lists are configured, `kinveil-firewall-update.timer` refreshes and atomically reloads `nftables` sets hitlessly without restarting VPN daemons.
 - **Xray L7 rules & fleet DNS (`[firewall.xray]`, `[dns]`):** `[firewall.xray]` enforces BitTorrent blocking (`block_bittorrent = true`), domain/geosite selectors (`block_domains`), and remote plain-text domain blocklists (`block_domain_lists`) inside Xray (`vless` and `hysteria2`). `[dns]` configures both `[dns].xray_servers` (`https+local://` DoH) and `[dns].amneziawg_servers`.
-- **Client split-tunneling (`[subscription.routing]`):** Set `bypass_countries` and/or `block_countries` (ISO 3166-1 alpha-2 codes), custom `direct_*`/`proxy_*`/`block_*` domain/IP selectors, and Split-DoH (`domestic_*` / `remote_*`) to compile native `routing` HTTP headers for both Happ (`happ://routing/onadd/...`) and Throne (`throne://route/...`).
+- **Client split-tunneling (`[subscription.routing]`):** Set `bypass_countries` and/or `block_countries` (ISO 3166-1 alpha-2 codes), custom `direct_*`/`proxy_*`/`block_*` domain/IP selectors, and Happ-only Split-DoH (`domestic_*` / `remote_*`) to compile native `routing` HTTP headers for both Happ (`happ://routing/onadd/...`) and Throne (`throne://route/...`).
 - **AmneziaWG 3.1 CPS (`I1`..`I5`) & obfuscation:** Set `jc`, `jmin`, `jmax`, `s1..s4`, `h1..h4`, `i1..i5`, or `content_padding_addition` under `[amneziawg.obfuscation]` in `kinveil config` to override per-server random defaults (maintaining `12 <= s* <= 1024` and `148 + s1 != 92 + s2`; `header_protection_key` always remains per-server secret entropy). Toggle `random_trailers` / `disable_cookies` under `[amneziawg]` if older clients are used.
 - **Traffic rollup retention (`[traffic]`):** Set `retention_days` (`90` by default, `1..=3650`) for automatic pruning of daily `/var/lib/kinveil/traffic/YYYY-MM-DD.tsv` rollups on `--traffic` servers.
-- **Local inspection:** Run `kinveil debug render /dev/shm/inspect` to unpack every server bundle, decoded subscription, and compiled routing JSON locally (`--allow-non-tmpfs` outside `/dev/shm`), then run `kinveil deploy` to push changes.
+- **Local inspection:** Run `kinveil debug render /dev/shm/inspect` (Linux) or `kinveil debug render ./inspect --allow-non-tmpfs` (outside Linux tmpfs / on macOS & Windows) to unpack every server bundle, decoded subscription, and compiled routing JSON locally, then run `kinveil deploy` to push changes.
 
 ---
 
@@ -199,18 +209,18 @@ kinveil config --reset [--yes]    # restore built-in commented defaults
 
 | Variable | Effect |
 | --- | --- |
-| `KINVEIL_STATE` | Override vault path (`--state <PATH>`). |
-| `KINVEIL_PASSPHRASE_FD` | File descriptor supplying one secret line per prompt (`/proc/self/fd/<N>` on Linux, `/dev/fd/<N>` on macOS). Takes precedence over `_COMMAND`. |
-| `KINVEIL_PASSPHRASE_COMMAND` | Shell command (`sh -c`) printing the vault passphrase on stdout (`LD_PRELOAD`/`LD_LIBRARY_PATH` stripped). |
-| `KINVEIL_CACHE_DIR` | Override binary artifact cache directory (`~/.cache/kinveil/artifacts`). |
+| `KINVEIL_STATE` | Override vault path (`--state <PATH>`; defaults to `$XDG_DATA_HOME/kinveil/state.enc` or `~/.local/share/kinveil/state.enc` on Unix, `%LOCALAPPDATA%\kinveil\state.enc` on Windows). |
+| `KINVEIL_PASSPHRASE_FD` | File descriptor supplying one secret line per prompt (`/proc/self/fd/<N>` on Linux, `/dev/fd/<N>` on macOS, `0`/stdin on Windows). Takes precedence over `_COMMAND`. |
+| `KINVEIL_PASSPHRASE_COMMAND` | Shell command (`sh -c` on Unix, `cmd.exe /d /s /c` on Windows) printing the vault passphrase on stdout (`LD_PRELOAD`/`LD_LIBRARY_PATH`/`DYLD_INSERT_LIBRARIES`/`DYLD_LIBRARY_PATH` stripped on Unix). |
+| `KINVEIL_CACHE_DIR` | Override binary artifact cache directory (`$XDG_CACHE_HOME/kinveil/artifacts` or `~/.cache/kinveil/artifacts` on Unix, `%LOCALAPPDATA%\kinveil\cache\artifacts` on Windows). |
 | `KINVEIL_XRAY_BIN` | Local Linux `x86_64` `xray` ELF binary path (highest precedence, air-gapped override). |
 | `KINVEIL_AMNEZIAWG_BIN` | Local Linux `x86_64` `amneziawg-go` ELF binary path (highest precedence, air-gapped override). |
 
-### Pinned Runtime Artifact Overrides (`[artifacts]`)
+### Pinned Runtime Artifact Overrides (`[artifacts.*]`)
 
-Update `Xray-core`, `geoip.dat`/`geosite.dat`, or prebuilt `amneziawg-go` independently via `[artifacts]` in `kinveil config` (requires both `*_url` (`https://`, non-local) and 64-hex `*_sha256`—failing cleanly on digest mismatch):
+Update `Xray-core`, `geoip.dat`/`geosite.dat`, or prebuilt `amneziawg-go` independently via `[artifacts.xray_zip]`, `[artifacts.geoip]`, `[artifacts.geosite]`, or `[artifacts.amneziawg]` sub-tables in `kinveil config` (each requires both `url` (`https://`, non-local) and 64-hex `sha256`—failing cleanly on digest mismatch):
 
-- **Resolution order:** `KINVEIL_*_BIN` -> `[artifacts]` URL + SHA-256 -> local `$KINVEIL_CACHE_DIR` -> bundled release binary (`share/kinveil/artifacts`) -> built-in pinned download (plus local `git` + `go >= 1.25` fallback for `amneziawg-go` only).
+- **Resolution order:** `KINVEIL_*_BIN` -> `[artifacts.*]` URL + SHA-256 -> local `$KINVEIL_CACHE_DIR` -> bundled release binary (`<exe_dir>/artifacts` or `<exe_dir>/../share/kinveil/artifacts`, which maps to `~/.local/share/kinveil/artifacts` under the default Unix install layout) -> built-in pinned download (plus local `git` + `go >= 1.25` fallback for `amneziawg-go` only).
 
 **Automation examples & completions:**
 
@@ -220,13 +230,15 @@ export KINVEIL_PASSPHRASE_COMMAND="security find-generic-password -s kinveil -w"
 export KINVEIL_PASSPHRASE_COMMAND="pass show kinveil/vault"                           # pass
 printf '%s\n%s\n' "$OLD_PASS" "$NEW_PASS" | KINVEIL_PASSPHRASE_FD=0 kinveil passwd    # non-interactive passwd
 kinveil completions bash > ~/.local/share/bash-completion/completions/kinveil
+# Windows PowerShell:
+# kinveil completions powershell | Out-String | Invoke-Expression
 ```
 
 ---
 
 ## 9. Backups & Passphrase Rotation
 
-- **Automatic rolling backups:** Every vault write saves `<state_dir>/backups/<stem>.<rev>.enc` (`0700`/`0600`), retaining the newest 20 revisions encrypted with the passphrase active when written.
+- **Automatic rolling backups:** Every vault write saves `<state_dir>/backups/<stem>.<rev>.enc` (`0700`/`0600` on Unix, owner-only NTFS ACLs on Windows), retaining the newest 20 revisions encrypted with the passphrase active when written.
 - **Manual backups & restore:** `kinveil backup <path>` and `kinveil restore <path> [-y]` verify decryption and state integrity, and `restore` advances `revision` above both the current vault and `backups/`.
 - **Rotate passphrase:** `kinveil passwd` re-encrypts `state.enc` with a fresh salt and nonce.
 

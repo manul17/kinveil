@@ -9,8 +9,26 @@ permissions:
   contents: read
 
 jobs:
+  verify-tag:
+    name: Verify Release Tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify Cargo.toml version matches release tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_version="${TAG#v}"
+          cargo_version="$(awk -F'"' '$1 ~ /^version[[:space:]]*=[[:space:]]*$/ { print $2; exit }' Cargo.toml)"
+          if [ "$cargo_version" != "$tag_version" ]; then
+            echo "Version mismatch: tag '$TAG' expects Cargo.toml version '$tag_version', got '$cargo_version'" >&2
+            exit 1
+          fi
+
   runtime-artifacts:
     name: Build & Verify Runtime Binaries
+    needs: [verify-tag]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -68,6 +86,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
+    needs: [verify-tag]
     strategy:
       fail-fast: false
       matrix:
@@ -79,18 +98,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Verify Cargo.toml version matches release tag
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          tag_version="${TAG#v}"
-          cargo_version="$(awk -F'"' '$1 ~ /^version[[:space:]]*=[[:space:]]*$/ { print $2; exit }' Cargo.toml)"
-          if [ "$cargo_version" != "$tag_version" ]; then
-            echo "Version mismatch: tag '$TAG' expects Cargo.toml version '$tag_version', got '$cargo_version'" >&2
-            exit 1
-          fi
 
       - name: Install musl toolchain
         run: |
@@ -130,9 +137,44 @@ jobs:
           name: bin-${{ matrix.target }}
           path: out/kinveil-${{ matrix.target }}
 
+  build-windows:
+    name: Build (x86_64-pc-windows-msvc)
+    needs: [verify-tag]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: x86_64-pc-windows-msvc
+
+      - name: Run test suite
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Smoke test binary
+        run: .\target\x86_64-pc-windows-msvc\release\kinveil.exe --version
+
+      - name: Stage binary artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\kinveil.exe out\kinveil-x86_64-pc-windows-msvc.exe
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bin-x86_64-pc-windows-msvc
+          path: out/kinveil-x86_64-pc-windows-msvc.exe
+
   publish:
     name: Publish GitHub Release
-    needs: [build, runtime-artifacts]
+    needs: [build, build-windows, runtime-artifacts]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -158,30 +200,40 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for target in \
-            x86_64-unknown-linux-musl \
-            aarch64-unknown-linux-musl; do
-            dir="kinveil-${TAG}-${target}"
+          stage_common_files() {
+            local dir="$1"
             rm -rf "stage/${dir}"
             mkdir -p "stage/${dir}/artifacts"
-            install -m 0755 "bins/kinveil-${target}" "stage/${dir}/kinveil"
-            install -m 0755 scripts/install-release.sh "stage/${dir}/install.sh"
             install -m 0755 runtime/xray-v26.11.9-linux-amd64 "stage/${dir}/artifacts/xray-v26.11.9-linux-amd64"
             install -m 0644 runtime/xray-v26.11.9-geoip.dat "stage/${dir}/artifacts/xray-v26.11.9-geoip.dat"
             install -m 0644 runtime/xray-v26.11.9-geosite.dat "stage/${dir}/artifacts/xray-v26.11.9-geosite.dat"
             install -m 0755 runtime/amneziawg-go-v3.1.20260828-linux-amd64 "stage/${dir}/artifacts/amneziawg-go-v3.1.20260828-linux-amd64"
             cp LICENSE README.md SECURITY.md config.example.toml "stage/${dir}/"
             cp -r docs "stage/${dir}/docs"
+          }
+          for target in \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl; do
+            dir="kinveil-${TAG}-${target}"
+            stage_common_files "${dir}"
+            install -m 0755 "bins/kinveil-${target}" "stage/${dir}/kinveil"
+            install -m 0755 scripts/install-release.sh "stage/${dir}/install.sh"
             tar -C stage -czf "dist/${dir}.tar.gz" "${dir}"
           done
+          win_target="x86_64-pc-windows-msvc"
+          win_dir="kinveil-${TAG}-${win_target}"
+          stage_common_files "${win_dir}"
+          install -m 0755 "bins/kinveil-${win_target}.exe" "stage/${win_dir}/kinveil.exe"
+          (cd stage && zip -qr "../dist/${win_dir}.zip" "${win_dir}")
           install -m 0755 runtime/amneziawg-go-v3.1.20260828-linux-amd64 dist/amneziawg-go-v3.1.20260828-linux-amd64
-          (cd dist && sha256sum *.tar.gz amneziawg-go-* > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz *.zip amneziawg-go-* > SHA256SUMS && cat SHA256SUMS)
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.zip
             dist/amneziawg-go-*
 
       - name: Delete existing non-draft release for tag
@@ -203,5 +255,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/amneziawg-go-*
             dist/SHA256SUMS

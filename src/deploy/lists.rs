@@ -1,12 +1,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use ureq::Agent;
 
+use crate::deploy::fetch_url_bytes;
 use crate::render::ResolvedFirewallLists;
 use crate::render::xray::normalize_xray_domain_selector;
 use crate::state::FirewallSettings;
@@ -101,6 +100,9 @@ fn decode_cidr_message(buf: &[u8]) -> Result<IpNet> {
             let octets: [u8; 4] = ip_bytes.try_into().expect("4 bytes");
             let p = u8::try_from(prefix)
                 .map_err(|_| anyhow!("invalid IPv4 prefix length {prefix} in geoip.dat"))?;
+            if p == 0 {
+                bail!("refusing catch-all /0 IPv4 CIDR in geoip.dat");
+            }
             let net = Ipv4Net::new(Ipv4Addr::from(octets), p)
                 .with_context(|| format!("invalid IPv4 CIDR prefix /{p} in geoip.dat"))?;
             Ok(IpNet::V4(net.trunc()))
@@ -109,6 +111,9 @@ fn decode_cidr_message(buf: &[u8]) -> Result<IpNet> {
             let octets: [u8; 16] = ip_bytes.try_into().expect("16 bytes");
             let p = u8::try_from(prefix)
                 .map_err(|_| anyhow!("invalid IPv6 prefix length {prefix} in geoip.dat"))?;
+            if p == 0 {
+                bail!("refusing catch-all /0 IPv6 CIDR in geoip.dat");
+            }
             let net = Ipv6Net::new(Ipv6Addr::from(octets), p)
                 .with_context(|| format!("invalid IPv6 CIDR prefix /{p} in geoip.dat"))?;
             Ok(IpNet::V6(net.trunc()))
@@ -230,25 +235,8 @@ pub fn parse_domain_list_text(text: &str, source: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn build_list_agent(https_only: bool) -> Agent {
-    Agent::config_builder()
-        .https_only(https_only)
-        .timeout_global(Some(Duration::from_secs(60)))
-        .build()
-        .into()
-}
-
-fn fetch_list_text(agent: &Agent, url: &str, label: &str) -> Result<String> {
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed downloading {label} from {url}"))?;
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_LIST_BYTES)
-        .read_to_vec()
-        .with_context(|| format!("failed reading {label} body from {url}"))?;
+fn fetch_list_text(url: &str, https_only: bool, label: &str) -> Result<String> {
+    let bytes = fetch_url_bytes(url, MAX_LIST_BYTES, https_only, label)?;
     String::from_utf8(bytes).with_context(|| format!("{label} from {url} is not valid UTF-8"))
 }
 
@@ -271,9 +259,6 @@ pub fn resolve_firewall_lists_inner(
     let mut missing_geoip_countries = Vec::new();
     let mut seen_domains = HashSet::new();
 
-    let need_http = !fw.block_ip_lists.is_empty() || !fw.xray.block_domain_lists.is_empty();
-    let mut agent_opt: Option<Agent> = need_http.then(|| build_list_agent(https_only));
-
     if !countries.is_empty() {
         let geo_map = extract_geoip_country_cidrs(geoip_bytes, &countries)?;
         for cc in &countries {
@@ -286,11 +271,12 @@ pub fn resolve_firewall_lists_inner(
                 if !geoip_bytes.is_empty() {
                     missing_geoip_countries.push(cc.clone());
                 }
-                let agent = agent_opt.get_or_insert_with(|| build_list_agent(https_only));
-                let v4_url = fw.auto_update.ipv4_country_url.replace("{cc}", cc);
-                let v6_url = fw.auto_update.ipv6_country_url.replace("{cc}", cc);
-                let v4_text = fetch_list_text(agent, &v4_url, &format!("IPv4 list for '{cc}'"))?;
-                let v6_text = fetch_list_text(agent, &v6_url, &format!("IPv6 list for '{cc}'"))?;
+                let v4_url = fw.ipv4_country_url.replace("{cc}", cc);
+                let v6_url = fw.ipv6_country_url.replace("{cc}", cc);
+                let v4_text =
+                    fetch_list_text(&v4_url, https_only, &format!("IPv4 list for '{cc}'"))?;
+                let v6_text =
+                    fetch_list_text(&v6_url, https_only, &format!("IPv6 list for '{cc}'"))?;
                 let (v4, v6_from_v4) = parse_ip_list_text(&v4_text, &v4_url)?;
                 let (v4_from_v6, v6) = parse_ip_list_text(&v6_text, &v6_url)?;
                 if v4.is_empty() && v6_from_v4.is_empty() && v4_from_v6.is_empty() && v6.is_empty()
@@ -311,8 +297,7 @@ pub fn resolve_firewall_lists_inner(
         if !seen_ip_urls.insert(url.to_owned()) {
             continue;
         }
-        let agent = agent_opt.get_or_insert_with(|| build_list_agent(https_only));
-        let text = fetch_list_text(agent, url, "firewall.block_ip_lists")?;
+        let text = fetch_list_text(url, https_only, "firewall.block_ip_lists")?;
         let (v4, v6) = parse_ip_list_text(&text, "firewall.block_ip_lists")?;
         if v4.is_empty() && v6.is_empty() {
             bail!("firewall.block_ip_lists URL {url} yielded zero CIDR entries");
@@ -327,8 +312,7 @@ pub fn resolve_firewall_lists_inner(
         if !seen_domain_urls.insert(url.to_owned()) {
             continue;
         }
-        let agent = agent_opt.get_or_insert_with(|| build_list_agent(https_only));
-        let text = fetch_list_text(agent, url, "firewall.xray.block_domain_lists")?;
+        let text = fetch_list_text(url, https_only, "firewall.xray.block_domain_lists")?;
         let domains = parse_domain_list_text(&text, "firewall.xray.block_domain_lists")?;
         if domains.is_empty() {
             bail!("firewall.xray.block_domain_lists URL {url} yielded zero domain entries");

@@ -10,20 +10,20 @@ use crate::state::{ServerRole, VpnProtocol};
 #[command(
     name = "kinveil",
     version,
-    about = "Kinveil declarative, stateless manager and deployer"
+    about = "Encrypted local control plane and deployer for Kinveil VPN servers"
 )]
 pub struct Cli {
     /// Path to encrypted state.enc file
     #[arg(long, global = true, env = "KINVEIL_STATE")]
-    pub state: Option<PathBuf>,
+    pub(crate) state: Option<PathBuf>,
 
     #[command(subcommand)]
-    pub command: Commands,
+    pub(crate) command: Commands,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Create a fresh encrypted state.enc
+    /// Create a fresh encrypted state.enc (generates a vault-wide admin SSH Ed25519 keypair)
     Init {
         /// HTTPS subscription domain (e.g. sub.example.com)
         #[arg(long)]
@@ -31,6 +31,14 @@ pub enum Commands {
         /// Optional subscription URL base path override (defaults to random URL path)
         #[arg(long)]
         base_path: Option<String>,
+        /// Import an existing unencrypted OpenSSH Ed25519 private key into state.enc instead of generating one
+        #[arg(long, value_name = "PATH")]
+        ssh_key: Option<PathBuf>,
+    },
+    /// Manage the vault-wide encrypted admin SSH Ed25519 key stored inside state.enc
+    AdminKey {
+        #[command(subcommand)]
+        action: AdminKeyCommand,
     },
     /// Print redacted summary of state.enc
     Show,
@@ -48,7 +56,7 @@ pub enum Commands {
         #[arg(long, conflicts_with_all = ["print", "file"])]
         reset: bool,
         /// Skip interactive confirmation prompt when using --reset
-        #[arg(long, short = 'y')]
+        #[arg(long, short = 'y', requires = "reset")]
         yes: bool,
     },
     /// Manage subscription domain, secret base path, and Cloudflare DNS settings
@@ -83,6 +91,9 @@ pub enum Commands {
         /// Skip interactive confirmation prompt when using --takeover
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Transient local OpenSSH private key path for first-time VPS bootstrap (applies to all targeted servers; combine with --server <id> in multi-server fleets; not saved in state.enc)
+        #[arg(long, value_name = "PATH")]
+        ssh_key: Option<PathBuf>,
     },
     /// Read-only health check (TCP + HTTPS by default; pass --ssh for remote systemd, UDP, and REALITY checks)
     Check {
@@ -140,6 +151,38 @@ pub enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum AdminKeyCommand {
+    /// Print the vault admin SSH public key and SHA-256 fingerprint
+    Show {
+        /// Print only the raw OpenSSH public key line (suitable for authorized_keys)
+        #[arg(long)]
+        public_only: bool,
+    },
+    /// Import an existing unencrypted OpenSSH Ed25519 private key into state.enc
+    Import {
+        /// Path to an unencrypted OpenSSH Ed25519 private key file
+        path: PathBuf,
+        /// Skip interactive confirmation prompt when replacing an existing key
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Print the raw vault admin SSH private key PEM to stdout
+    Export,
+    /// Generate a fresh vault admin SSH Ed25519 key (keeps previous key for zero-lockout deploy)
+    Rotate {
+        /// Skip interactive confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Remove the previous admin SSH key retained during rotation or import after `kinveil deploy`
+    Prune {
+        /// Skip interactive confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum SubscriptionCommand {
     /// Print subscription domain, host server, interval, routing, and Cloudflare DNS status
     Show {
@@ -182,7 +225,7 @@ pub enum CloudflareCommand {
         #[arg(long, default_value_t = 60)]
         ttl: u32,
     },
-    /// Update Cloudflare Zone ID or TTL without re-entering the API token
+    /// Update Cloudflare Zone ID, TTL, or API token
     Update {
         /// Updated Cloudflare 32-hex-character Zone ID
         #[arg(long)]
@@ -190,6 +233,9 @@ pub enum CloudflareCommand {
         /// Updated DNS record TTL in seconds (1 = auto, or 60..=86400)
         #[arg(long)]
         ttl: Option<u32>,
+        /// Prompt securely for a replacement Cloudflare API token
+        #[arg(long)]
+        rotate_token: bool,
     },
     /// Remove Cloudflare DNS credentials from state.enc
     Clear,
@@ -201,7 +247,7 @@ pub enum DebugCommand {
     Render {
         /// Output directory (must not exist; must live under /dev/shm on Linux unless --allow-non-tmpfs is set)
         dir: PathBuf,
-        /// Allow writing rendered secrets outside RAM-backed /dev/shm tmpfs (for CI/macOS)
+        /// Allow writing rendered secrets outside RAM-backed /dev/shm tmpfs (for CI/macOS/Windows)
         #[arg(long)]
         allow_non_tmpfs: bool,
     },
@@ -361,6 +407,17 @@ pub enum ServerCommand {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
     },
+    /// Open an interactive admin SSH shell (or run a command) on a server using the vault key
+    Ssh {
+        /// Server ID
+        id: String,
+        /// Transient local OpenSSH private key override (not saved in state.enc)
+        #[arg(long, value_name = "PATH")]
+        ssh_key: Option<PathBuf>,
+        /// Optional remote command and arguments (pass after `--` if flags are included)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Remove one or more servers from state
     Remove {
         /// Server ID(s)
@@ -369,6 +426,9 @@ pub enum ServerCommand {
         /// SSH in first to stop managed services, delete vpnssh* users, and remove firewall rules
         #[arg(long)]
         wipe: bool,
+        /// Transient local OpenSSH private key override when using --wipe (not saved in state.enc)
+        #[arg(long, value_name = "PATH", requires = "wipe")]
+        ssh_key: Option<PathBuf>,
         /// Skip interactive confirmation prompt
         #[arg(long, short = 'y')]
         yes: bool,
@@ -385,9 +445,9 @@ pub struct ServerAddArgs {
     /// Human-readable server label (e.g. "DE Germany")
     #[arg(long)]
     pub label: String,
-    /// Comma-separated roles: vpn,subscription
-    #[arg(long, value_enum, value_delimiter = ',', default_value = "vpn")]
-    pub roles: Vec<ServerRole>,
+    /// Comma-separated roles: vpn,subscription (defaults to vpn; first enabled server also receives subscription when omitted)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub roles: Option<Vec<ServerRole>>,
     /// Comma-separated VPN protocols override (inherits config.toml when omitted): vless,hysteria2,amneziawg,ssh-forwarding
     #[arg(long, value_enum, value_delimiter = ',')]
     pub protocols: Vec<VpnProtocol>,
@@ -421,9 +481,6 @@ pub struct ServerAddArgs {
     /// Admin SSH user
     #[arg(long, default_value = "root", help_heading = "Admin SSH")]
     pub ssh_user: String,
-    /// Optional OpenSSH private key path (-o IdentitiesOnly=yes -i <path>)
-    #[arg(long, help_heading = "Admin SSH")]
-    pub ssh_key: Option<String>,
     /// Explicit OpenSSH host public key ('<type> <base64>')
     #[arg(long, help_heading = "Admin SSH")]
     pub ssh_host_key: Option<String>,
@@ -465,7 +522,7 @@ pub struct ServerUpdateArgs {
     /// Updated human-readable server label
     #[arg(long)]
     pub label: Option<String>,
-    /// Updated public IPv4 address (also syncs admin SSH host if previously equal to public IPv4 and refreshes Hysteria2 TLS cert)
+    /// Updated public IPv4 address (admin SSH inherits it unless --ssh-host is set; refreshes Hysteria2 TLS cert)
     #[arg(long)]
     pub ipv4: Option<String>,
     /// Updated public IPv6 address
@@ -569,21 +626,18 @@ pub struct ServerUpdateArgs {
     /// Clear all existing port overrides before applying any new --*-port flags
     #[arg(long, help_heading = "Port Overrides")]
     pub clear_ports: bool,
-    /// Updated admin SSH host
-    #[arg(long, help_heading = "Admin SSH")]
+    /// Explicit admin SSH host override
+    #[arg(long, help_heading = "Admin SSH", conflicts_with = "clear_ssh_host")]
     pub ssh_host: Option<String>,
+    /// Clear explicit admin SSH host override (inherit public IPv4)
+    #[arg(long, help_heading = "Admin SSH", conflicts_with = "ssh_host")]
+    pub clear_ssh_host: bool,
     /// Updated admin SSH port
     #[arg(long, help_heading = "Admin SSH")]
     pub ssh_port: Option<u16>,
     /// Updated admin SSH user
     #[arg(long, help_heading = "Admin SSH")]
     pub ssh_user: Option<String>,
-    /// Updated OpenSSH private key path (-o IdentitiesOnly=yes -i <path>)
-    #[arg(long, help_heading = "Admin SSH", conflicts_with = "clear_ssh_key")]
-    pub ssh_key: Option<String>,
-    /// Remove the configured admin SSH identity file path
-    #[arg(long, help_heading = "Admin SSH", conflicts_with = "ssh_key")]
-    pub clear_ssh_key: bool,
     /// Updated OpenSSH host public key ('<type> <base64>'); re-scanned/looked up if SSH host or port changes
     #[arg(long, help_heading = "Admin SSH")]
     pub ssh_host_key: Option<String>,
@@ -597,4 +651,7 @@ pub struct ServerUpdateArgs {
     /// Disable daily UID-keyed traffic accounting on this server
     #[arg(long, help_heading = "Traffic Accounting", conflicts_with = "traffic")]
     pub no_traffic: bool,
+    /// Skip interactive confirmation prompt when removing the 'vpn' role drops server VPN keys
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }

@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::process::Command;
 
 use base64::Engine as _;
@@ -21,7 +22,7 @@ use kinveil::render::subscriptions::{
     SubVariant, render_subscription_body, render_subscription_lines_for_server,
 };
 use kinveil::render::xray::{render_systemd_unit as render_xray_unit, render_xray_config};
-use kinveil::state::{VpnProtocol, parse_config_toml};
+use kinveil::state::{AdminSshKey, VpnProtocol};
 use kinveil::validate::validate_state;
 
 #[test]
@@ -168,6 +169,51 @@ fn server_bundle_permissions_and_deferred_caddy_retirement() {
     assert!(bundle1.contains_key("files/etc/sysctl.d/90-kinveil.conf"));
     assert!(bundle1.contains_key("files/etc/systemd/resolved.conf.d/90-kinveil.conf"));
     assert!(bundle1.contains_key("files/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf"));
+    assert_eq!(bundle1["meta/sync-admin-key.sh"].0, 0o644);
+    assert_eq!(bundle1["meta/admin-authorized-key.pub"].0, 0o644);
+    assert_eq!(
+        String::from_utf8_lossy(&bundle1["meta/admin-authorized-key.pub"].1),
+        state.admin_key.authorized_key_line().unwrap()
+    );
+    assert!(!bundle1.contains_key("meta/admin-previous-key.pub"));
+
+    // Pending admin SSH key rotation stages both new and previous public keys for install.sh and disable.sh.
+    let mut rotated_admin_state = state.clone();
+    let old_key = rotated_admin_state.admin_key.private_key.clone();
+    let old_pub = rotated_admin_state.admin_key.public_key().unwrap();
+    rotated_admin_state.admin_key = AdminSshKey::generate().unwrap();
+    rotated_admin_state.admin_key.previous_private_key = Some(old_key);
+    let rot_bundle = unpack_tar_gz(
+        &build_server_bundle(
+            &rotated_admin_state,
+            &rotated_admin_state.servers[0],
+            &artifacts,
+            &empty_lists,
+            BundleOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rot_bundle["meta/admin-authorized-key.pub"].1),
+        rotated_admin_state.admin_key.authorized_key_line().unwrap()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rot_bundle["meta/admin-previous-key.pub"].1),
+        format!("{old_pub}\n")
+    );
+    let rot_disabled = unpack_tar_gz(
+        &build_disabled_server_bundle(&rotated_admin_state, &rotated_admin_state.servers[2])
+            .unwrap(),
+    );
+    assert_eq!(rot_disabled["meta/sync-admin-key.sh"].0, 0o644);
+    assert_eq!(
+        String::from_utf8_lossy(&rot_disabled["meta/admin-authorized-key.pub"].1),
+        rotated_admin_state.admin_key.authorized_key_line().unwrap()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rot_disabled["meta/admin-previous-key.pub"].1),
+        format!("{old_pub}\n")
+    );
     assert!(bundle1.contains_key("files/etc/systemd/system/kinveil-xray.service"));
     assert!(bundle1.contains_key("files/etc/systemd/system/kinveil-awg.service"));
     assert!(bundle1.contains_key("files/etc/systemd/system/kinveil-ssh.service"));
@@ -219,8 +265,12 @@ fn server_bundle_permissions_and_deferred_caddy_retirement() {
 
     let disabled_bundle = unpack_tar_gz(&build_disabled_server_bundle(&state, srv3).unwrap());
     assert!(disabled_bundle.contains_key("install.sh"));
-    assert!(
-        String::from_utf8_lossy(&disabled_bundle["install.sh"].1).contains("ADMIN_SSH_PORT=2220\n")
+    let disabled_install = String::from_utf8_lossy(&disabled_bundle["install.sh"].1);
+    assert!(disabled_install.contains("ADMIN_SSH_USER=\"root\"\nADMIN_SSH_PORT=2220\n"));
+    assert!(disabled_bundle.contains_key("meta/sync-admin-key.sh"));
+    assert_eq!(
+        String::from_utf8_lossy(&disabled_bundle["meta/admin-authorized-key.pub"].1),
+        state.admin_key.authorized_key_line().unwrap()
     );
     assert!(disabled_bundle.contains_key("files/etc/nftables.conf"));
     assert!(
@@ -234,8 +284,29 @@ fn server_bundle_permissions_and_deferred_caddy_retirement() {
     assert!(cmd_ops.starts_with("sudo -n sh -c "));
     assert!(cmd_root.contains("/run/kinveil-stage.XXXXXX"));
     assert!(cmd_root.contains(r#"bash "$STAGE/install.sh" "$STAGE""#));
-    assert!(cmd_root.contains(r#"trap '\''rm -rf "$STAGE"'\'' EXIT"#));
-    assert!(cmd_ops.contains(r#"trap '\''rm -rf "$STAGE"'\'' EXIT"#));
+    assert!(cmd_root.contains(r#"trap '\''rm -rf "$STAGE"'\'' EXIT; trap '\''exit 129'\'' HUP; trap '\''exit 130'\'' INT; trap '\''exit 143'\'' TERM"#));
+    assert!(cmd_ops.contains(r#"trap '\''rm -rf "$STAGE"'\'' EXIT; trap '\''exit 129'\'' HUP; trap '\''exit 130'\'' INT; trap '\''exit 143'\'' TERM"#));
+    // Ensure embedded shell scripts uploaded to Debian servers never contain CRLF bytes.
+    assert!(
+        !bundle1["install.sh"].1.contains(&b'\r'),
+        "install.sh must use LF line endings"
+    );
+    assert!(
+        !bundle1["meta/sync-admin-key.sh"].1.contains(&b'\r'),
+        "sync-admin-key.sh must use LF line endings"
+    );
+    assert!(
+        !disabled_bundle["install.sh"].1.contains(&b'\r'),
+        "disable.sh must use LF line endings"
+    );
+    assert!(
+        !bundle1["files/etc/kinveil/awg/apply-uapi.sh"]
+            .1
+            .contains(&b'\r'),
+        "apply-uapi.sh must use LF line endings"
+    );
+
+    #[cfg(unix)]
     for cmd in [&cmd_root, &cmd_ops] {
         let syntax_status = Command::new("sh")
             .args(["-n", "-c", cmd])
@@ -254,16 +325,30 @@ fn caddy_profile_title_and_routing_compilation() {
             "[subscription]\nprofile_title = \"My Home Net\"\n\n[subscription.routing]\nhapp_link = \"happ://routing/onadd/abc123\"\n",
         )
         .unwrap();
+    let custom_compiled =
+        compile_subscription_routing(&state.settings().subscription.routing).unwrap();
+    assert_eq!(
+        custom_compiled.happ_header.as_deref(),
+        Some("happ://routing/onadd/abc123")
+    );
+    assert_eq!(custom_compiled.throne_header, None);
     let custom_caddy = render_caddyfile(&state).unwrap();
     assert!(custom_caddy.contains("Profile-Title \"base64:TXkgSG9tZSBOZXQ=\""));
     assert!(custom_caddy.contains("routing \"happ://routing/onadd/abc123\""));
+    assert_eq!(
+        custom_caddy
+            .matches("routing \"happ://routing/onadd/abc123\"")
+            .count(),
+        1,
+        "happ_link must not leak into Throne route"
+    );
 
     state
         .set_config_toml(
             "[subscription.routing]\nbypass_countries = [\"de\"]\nblock_countries = [\"fr\", \"jp\"]\ndirect_domains = [\"domain:example.de\"]\ndomestic_doh = \"https://9.9.9.9/dns-query\"\ndomestic_dns_ip = \"9.9.9.9\"\n",
         )
         .unwrap();
-    let compiled = compile_subscription_routing(&state.settings.subscription.routing).unwrap();
+    let compiled = compile_subscription_routing(&state.settings().subscription.routing).unwrap();
     let happ_link = compiled.happ_header.as_deref().unwrap();
     let throne_link = compiled.throne_header.as_deref().unwrap();
     assert!(happ_link.starts_with("happ://routing/onadd/"));
@@ -326,9 +411,9 @@ fn firewall_country_domain_ip_blocking_and_dns_settings() {
             "[firewall]\nblock_countries = [\"jp\", \"de\"]\nblock_cidrs = [\"203.0.113.5/24\"]\nblock_ip_lists = [\"https://lists.example.com/ips.txt\"]\n\n[firewall.auto_update]\ninterval_hours = 12\n\n[firewall.xray]\nblock_domains = [\"full:custom.example.com\", \"geosite:category-ads\"]\nblock_domain_lists = [\"https://lists.example.com/domains.txt\"]\n\n[dns]\nxray_servers = [\"https+local://1.1.1.1/dns-query\"]\namneziawg_servers = [\"1.1.1.1\"]\n\n[vless.xhttp]\npath = \"/custom-edge\"\n\n[amneziawg]\nrandom_trailers = false\ndisable_cookies = false\n",
         )
         .unwrap();
-    assert!(state.settings.firewall.needs_country_geoip());
-    assert!(state.settings.firewall.needs_xray_geodata());
-    assert!(state.settings.firewall.auto_update_active());
+    assert!(state.settings().firewall.needs_country_geoip());
+    assert!(state.settings().firewall.needs_xray_geodata());
+    assert!(state.settings().firewall.auto_update_active());
     validate_state(&state).unwrap();
 
     let lists = ResolvedFirewallLists {
@@ -495,8 +580,7 @@ fn protocol_toggles_global_and_per_server_control_renders_and_bundles() {
         .expect("restore default settings");
     let vpn2 = awg_only.servers[1].vpn.as_mut().unwrap();
     vpn2.protocols = Some(BTreeSet::from([VpnProtocol::AmneziaWg]));
-    assert_eq!(parse_config_toml("").unwrap(), awg_only.settings);
-    let eff = awg_only.servers[1].effective_config(&awg_only.settings, false);
+    let eff = awg_only.effective_server_config(&awg_only.servers[1]);
     assert!(!eff.has_xray);
     assert!(eff.has_amneziawg);
 
@@ -728,16 +812,14 @@ fn traffic_accounting_toggles_and_bundle_rendering() {
     assert!(!bundle_off.contains_key("bin/snapshot-traffic.sh"));
     assert!(!bundle_off.contains_key("files/etc/kinveil/traffic/config.env"));
 
-    // Custom [traffic].retention_days = 30 with non-Xray flush unit and opt-out server
+    // Custom [traffic].retention_days = 30 with non-Xray flush unit
     state
         .set_config_toml("[traffic]\nretention_days = 30\n")
         .unwrap();
-    state.servers[0].vpn.as_mut().unwrap().traffic = true;
     state.servers[0].vpn.as_mut().unwrap().protocols = Some(BTreeSet::from([
         VpnProtocol::AmneziaWg,
         VpnProtocol::SshForwarding,
     ]));
-    state.servers[1].vpn.as_mut().unwrap().traffic = false;
     validate_state(&state).unwrap();
 
     let bundle_awg_traffic = unpack_tar_gz(
@@ -758,16 +840,4 @@ fn traffic_accounting_toggles_and_bundle_rendering() {
         &bundle_awg_traffic["files/etc/systemd/system/kinveil-traffic-flush.service"].1,
     );
     assert!(!flush_no_xray.contains("kinveil-xray.service"));
-
-    let bundle_opt_out = unpack_tar_gz(
-        &build_server_bundle(
-            &state,
-            &state.servers[1],
-            &artifacts,
-            &empty_lists,
-            BundleOptions::default(),
-        )
-        .unwrap(),
-    );
-    assert!(!bundle_opt_out.contains_key("bin/snapshot-traffic.sh"));
 }

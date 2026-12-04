@@ -1,10 +1,12 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(unix)]
 use std::fs::Permissions;
 use std::io::Read as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU16;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -12,8 +14,8 @@ use flate2::read::GzDecoder;
 use kinveil::crypto::{generate_openssh_ed25519, sha256_hex};
 use kinveil::deploy::artifacts::RuntimeArtifacts;
 use kinveil::state::{
-    AdminSsh, CloudflareConfig, SecretString, Server, ServerVpn, State, User, VpnProtocol,
-    now_utc_seconds,
+    AwgObfuscationOverrides, CloudflareConfig, SecretString, Server, ServerSsh, ServerVpn, State,
+    User, VpnProtocol, now_utc_seconds,
 };
 use tar::Archive;
 
@@ -24,38 +26,45 @@ pub struct TempPrivateDir {
 
 impl TempPrivateDir {
     pub fn new(prefix: &str) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix(prefix)
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir()
-            .expect("create 0700 tempdir");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(0o700));
+        let dir = builder.tempdir().expect("create private tempdir");
         let path = dir.path().to_path_buf();
         Self { _dir: dir, path }
     }
 }
 
-pub fn make_user(uid: u32, enabled: bool) -> User {
+fn make_user(uid: u32, enabled: bool) -> User {
     let mut user = User::generate(uid).expect("generate user");
     user.enabled = enabled;
     user
 }
 
-pub struct ServerSpec<'a> {
-    pub ipv6: Option<&'a str>,
-    pub protocols: Option<&'a [VpnProtocol]>,
-    pub enabled: bool,
-    pub admin_ssh_port: u16,
-    pub sni: &'a str,
-    pub vless_port: Option<u16>,
-    pub hysteria2_port: Option<u16>,
-    pub amneziawg_port: Option<u16>,
+struct ServerSpec<'a> {
+    ipv6: Option<&'a str>,
+    protocols: Option<&'a [VpnProtocol]>,
+    enabled: bool,
+    admin_ssh_port: u16,
+    sni: &'a str,
+    vless_port: Option<u16>,
+    hysteria2_port: Option<u16>,
+    amneziawg_port: Option<u16>,
 }
 
-pub fn make_server(id: &str, label: &str, ipv4: &str, spec: ServerSpec<'_>) -> Server {
+fn make_server(id: &str, label: &str, ipv4: &str, spec: ServerSpec<'_>) -> Server {
     let ip: Ipv4Addr = ipv4.parse().expect("ipv4");
     let (_, host_pub) = generate_openssh_ed25519("admin").expect("admin ssh host key");
-    let mut vpn = ServerVpn::generate(id, ip, Some(spec.sni.to_owned()), None, None)
-        .expect("generate server vpn");
+    let mut vpn = ServerVpn::generate(
+        id,
+        ip,
+        Some(spec.sni.to_owned()),
+        None,
+        None,
+        &AwgObfuscationOverrides::default(),
+    )
+    .expect("generate server vpn");
     vpn.protocols = spec
         .protocols
         .map(|list| list.iter().copied().collect::<BTreeSet<_>>());
@@ -77,11 +86,10 @@ pub fn make_server(id: &str, label: &str, ipv4: &str, spec: ServerSpec<'_>) -> S
         note: None,
         public_ipv4: ip,
         public_ipv6: spec.ipv6.map(|s| s.parse::<Ipv6Addr>().expect("ipv6")),
-        admin_ssh: AdminSsh {
-            host: ipv4.to_owned(),
+        ssh: ServerSsh {
+            host: None,
             port: NonZeroU16::new(spec.admin_ssh_port).expect("non-zero"),
             user: "root".to_owned(),
-            identity_file: None,
             host_public_key: host_pub,
         },
         vpn: Some(vpn),

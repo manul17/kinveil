@@ -48,13 +48,13 @@ pub fn render_xray_config(
         .vpn
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("server {} lacks vpn configuration", server.id))?;
-    let eff = server.effective_config(&state.settings, state.is_subscription_server(&server.id));
+    let eff = state.effective_server_config(server);
     if !eff.has_vless && !eff.has_hysteria2 {
         bail!("server {} has no active Xray protocols enabled", server.id);
     }
 
-    let vless_cfg = &state.settings.vless;
-    let hyst_cfg = &state.settings.hysteria2;
+    let vless_cfg = &state.settings().vless;
+    let hyst_cfg = &state.settings().hysteria2;
 
     let mut inbounds = Vec::new();
     if eff.has_vless {
@@ -191,7 +191,7 @@ pub fn render_xray_config(
     }
 
     let mut rules = Vec::new();
-    let fw = &state.settings.firewall;
+    let fw = &state.settings().firewall;
     if fw.xray.block_bittorrent {
         rules.push(json!({
             "type": "field",
@@ -302,7 +302,7 @@ pub fn render_xray_config(
     doc.insert(
         "dns".to_owned(),
         json!({
-            "servers": state.settings.dns.xray_servers
+            "servers": state.settings().dns.xray_servers
         }),
     );
     doc.insert("inbounds".to_owned(), json!(inbounds));

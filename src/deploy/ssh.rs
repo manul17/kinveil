@@ -1,13 +1,15 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ssh_key::PublicKey;
 
-use crate::state::AdminSsh;
+use crate::platform;
+use crate::state::{AdminSshKey, ServerSsh};
+use crate::validate::validate_existing_ssh_identity_file;
 
 fn record_host_key_candidate(
     key_type: &str,
@@ -81,9 +83,7 @@ pub fn lookup_known_hosts_key(
             vec![&bracketed]
         };
         for query in queries {
-            let Ok(out) = Command::new("ssh-keygen")
-                .env_remove("LD_PRELOAD")
-                .env_remove("LD_LIBRARY_PATH")
+            let Ok(out) = platform::sanitized_command("ssh-keygen")
                 .args(["-F", query, "-f"])
                 .arg(known_hosts_path)
                 .stdin(Stdio::null())
@@ -131,20 +131,66 @@ pub struct SshOutput {
     pub stderr: String,
 }
 
-struct EphemeralKnownHosts {
-    file: tempfile::NamedTempFile,
+#[derive(Debug, Clone, Copy)]
+pub enum SshAuth<'a> {
+    /// Authenticate with the vault's embedded Ed25519 admin key (trying `previous_private_key`
+    /// in the same OpenSSH handshake during pending rotation).
+    Vault(&'a AdminSshKey),
+    /// Authenticate with a transient operator-supplied local OpenSSH private key file.
+    IdentityFile(&'a Path),
 }
 
-impl EphemeralKnownHosts {
-    fn create(line: &str) -> Result<Self> {
-        let mut file = tempfile::Builder::new()
-            .prefix("kinveil-kh-")
-            .suffix(".txt")
-            .permissions(fs::Permissions::from_mode(0o600))
-            .tempfile()?;
-        file.write_all(line.as_bytes())?;
-        file.as_file().sync_all()?;
-        Ok(Self { file })
+fn write_private_pem(path: &Path, pem: &str) -> Result<()> {
+    let mut f = platform::open_private_new_file(path, 0o600)?;
+    f.write_all(pem.as_bytes())?;
+    if !pem.ends_with('\n') {
+        f.write_all(b"\n")?;
+    }
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Ephemeral private directory holding the pinned `known_hosts` file and (for vault auth)
+/// temporary `id_ed25519` (+ optional `id_ed25519_prev`) files. All files are closed before
+/// spawning `ssh` (required by OpenSSH for Windows) and zeroed before deletion on drop.
+struct EphemeralSshFiles {
+    _dir: platform::SecureTempDir,
+    known_hosts_path: PathBuf,
+    identity_paths: Vec<PathBuf>,
+}
+
+impl EphemeralSshFiles {
+    fn create(known_hosts_line: &str, auth: SshAuth<'_>) -> Result<Self> {
+        let dir = platform::SecureTempDir::create("kinveil-ssh-", false)?;
+        let known_hosts_path = dir.path().join("known_hosts");
+        {
+            let mut f = platform::open_private_new_file(&known_hosts_path, 0o600)?;
+            f.write_all(known_hosts_line.as_bytes())?;
+            f.sync_all()?;
+        }
+        let identity_paths = match auth {
+            SshAuth::Vault(admin_key) => {
+                let mut paths = Vec::with_capacity(2);
+                let primary = dir.path().join("id_ed25519");
+                write_private_pem(&primary, admin_key.private_key.as_str())?;
+                paths.push(primary);
+                if let Some(ref prev) = admin_key.previous_private_key {
+                    let prev_path = dir.path().join("id_ed25519_prev");
+                    write_private_pem(&prev_path, prev.as_str())?;
+                    paths.push(prev_path);
+                }
+                paths
+            }
+            SshAuth::IdentityFile(path) => {
+                validate_existing_ssh_identity_file(path, "--ssh-key")?;
+                vec![path.to_path_buf()]
+            }
+        };
+        Ok(Self {
+            _dir: dir,
+            known_hosts_path,
+            identity_paths,
+        })
     }
 }
 
@@ -156,10 +202,10 @@ pub(crate) fn format_known_hosts_entry(host: &str, port: u16, pub_key: &str) -> 
     }
 }
 
-pub fn format_known_hosts_line(admin: &AdminSsh) -> String {
+fn format_known_hosts_line(ssh: &ServerSsh, effective_host: &str) -> String {
     format!(
         "{}\n",
-        format_known_hosts_entry(&admin.host, admin.port.get(), &admin.host_public_key)
+        format_known_hosts_entry(effective_host, ssh.port.get(), &ssh.host_public_key)
     )
 }
 
@@ -168,67 +214,149 @@ pub(crate) fn shell_single_quote(s: &str) -> String {
     format!("'{escaped}'")
 }
 
-pub fn build_ssh_args(admin: &AdminSsh, known_hosts_path: &Path, remote_cmd: &str) -> Vec<String> {
-    let port_str = admin.port.to_string();
-    let kh_opt = format!("UserKnownHostsFile={}", known_hosts_path.display());
-    let target = format!("{}@{}", admin.user, admin.host);
-
-    let mut args = vec![
-        "-T".to_owned(),
-        "-p".to_owned(),
-        port_str,
-        "-o".to_owned(),
-        "BatchMode=yes".to_owned(),
-        "-o".to_owned(),
-        "StrictHostKeyChecking=yes".to_owned(),
-        "-o".to_owned(),
-        "GlobalKnownHostsFile=/dev/null".to_owned(),
-        "-o".to_owned(),
-        kh_opt,
-        "-o".to_owned(),
-        "ClearAllForwardings=yes".to_owned(),
-        "-o".to_owned(),
-        "ForwardAgent=no".to_owned(),
-        "-o".to_owned(),
-        "ForwardX11=no".to_owned(),
-        "-o".to_owned(),
-        "PermitLocalCommand=no".to_owned(),
-        "-o".to_owned(),
-        "UpdateHostKeys=no".to_owned(),
-        "-o".to_owned(),
-        "ConnectTimeout=15".to_owned(),
-        "-o".to_owned(),
-        "ServerAliveInterval=10".to_owned(),
-        "-o".to_owned(),
-        "ServerAliveCountMax=3".to_owned(),
-    ];
-    if let Some(ref key_path) = admin.identity_file {
-        args.push("-o".to_owned());
-        args.push("IdentitiesOnly=yes".to_owned());
-        args.push("-i".to_owned());
-        args.push(key_path.clone());
+fn format_user_known_hosts_opt(known_hosts_path: &Path) -> Result<OsString> {
+    let raw_bytes = known_hosts_path.as_os_str().as_encoded_bytes();
+    if raw_bytes
+        .iter()
+        .any(|&b| b == b'"' || b == b'\n' || b == b'\r' || b == 0)
+    {
+        bail!(
+            "temporary known_hosts path {} contains characters unsupported by OpenSSH options",
+            known_hosts_path.display()
+        );
     }
-    args.push("--".to_owned());
-    args.push(target);
-    args.push(remote_cmd.to_owned());
-    args
+    let has_ws = known_hosts_path.to_str().map_or_else(
+        || raw_bytes.iter().any(|b| b.is_ascii_whitespace()),
+        |s| s.chars().any(char::is_whitespace),
+    );
+    let mut opt = OsString::from("UserKnownHostsFile=");
+    if has_ws {
+        opt.push("\"");
+        opt.push(known_hosts_path.as_os_str());
+        opt.push("\"");
+    } else {
+        opt.push(known_hosts_path.as_os_str());
+    }
+    Ok(opt)
+}
+
+fn global_known_hosts_opt() -> &'static str {
+    #[cfg(windows)]
+    {
+        "GlobalKnownHostsFile=none"
+    }
+    #[cfg(not(windows))]
+    {
+        "GlobalKnownHostsFile=/dev/null"
+    }
+}
+
+fn push_common_ssh_opts(
+    args: &mut Vec<OsString>,
+    ssh: &ServerSsh,
+    known_hosts_path: &Path,
+    identity_paths: &[PathBuf],
+    batch_mode: bool,
+) -> Result<()> {
+    if batch_mode {
+        args.push(OsString::from("-T"));
+    }
+    let user_kh = format_user_known_hosts_opt(known_hosts_path)?;
+    args.extend([
+        OsString::from("-F"),
+        OsString::from("none"),
+        OsString::from("-o"),
+        OsString::from("ControlMaster=no"),
+        OsString::from("-o"),
+        OsString::from("ControlPath=none"),
+        OsString::from("-p"),
+        OsString::from(ssh.port.to_string()),
+        OsString::from("-o"),
+        OsString::from("StrictHostKeyChecking=yes"),
+        OsString::from("-o"),
+        OsString::from(global_known_hosts_opt()),
+        OsString::from("-o"),
+        user_kh,
+        OsString::from("-o"),
+        OsString::from("IdentitiesOnly=yes"),
+    ]);
+    for id_path in identity_paths {
+        args.push(OsString::from("-i"));
+        args.push(id_path.as_os_str().to_os_string());
+    }
+    args.extend([
+        OsString::from("-o"),
+        OsString::from("ClearAllForwardings=yes"),
+        OsString::from("-o"),
+        OsString::from("ForwardAgent=no"),
+        OsString::from("-o"),
+        OsString::from("ForwardX11=no"),
+        OsString::from("-o"),
+        OsString::from("PermitLocalCommand=no"),
+        OsString::from("-o"),
+        OsString::from("UpdateHostKeys=no"),
+        OsString::from("-o"),
+        OsString::from("ConnectTimeout=15"),
+        OsString::from("-o"),
+        OsString::from("ServerAliveInterval=10"),
+        OsString::from("-o"),
+        OsString::from("ServerAliveCountMax=3"),
+    ]);
+    if batch_mode {
+        args.push(OsString::from("-o"));
+        args.push(OsString::from("BatchMode=yes"));
+    }
+    Ok(())
+}
+
+pub fn build_ssh_args(
+    ssh: &ServerSsh,
+    effective_host: &str,
+    known_hosts_path: &Path,
+    identity_paths: &[PathBuf],
+    remote_cmd: &str,
+) -> Result<Vec<OsString>> {
+    let mut args = Vec::with_capacity(38 + identity_paths.len() * 2);
+    push_common_ssh_opts(&mut args, ssh, known_hosts_path, identity_paths, true)?;
+    args.push(OsString::from("--"));
+    args.push(OsString::from(format!("{}@{effective_host}", ssh.user)));
+    args.push(OsString::from(remote_cmd));
+    Ok(args)
+}
+
+pub fn build_interactive_ssh_args(
+    ssh: &ServerSsh,
+    effective_host: &str,
+    known_hosts_path: &Path,
+    identity_paths: &[PathBuf],
+    command: &[String],
+) -> Result<Vec<OsString>> {
+    let mut args = Vec::with_capacity(36 + identity_paths.len() * 2 + command.len());
+    push_common_ssh_opts(&mut args, ssh, known_hosts_path, identity_paths, false)?;
+    args.push(OsString::from("--"));
+    args.push(OsString::from(format!("{}@{effective_host}", ssh.user)));
+    args.extend(command.iter().map(OsString::from));
+    Ok(args)
 }
 
 pub fn run_ssh(
-    admin: &AdminSsh,
+    ssh: &ServerSsh,
+    effective_host: &str,
+    auth: SshAuth<'_>,
     remote_cmd: &str,
     stdin_payload: Option<&[u8]>,
 ) -> Result<SshOutput> {
-    if let Some(ref key_path) = admin.identity_file {
-        crate::validate::validate_ssh_identity_file(key_path, "admin_ssh.identity_file")?;
-    }
-    let kh = EphemeralKnownHosts::create(&format_known_hosts_line(admin))?;
-    let args = build_ssh_args(admin, kh.file.path(), remote_cmd);
+    let files = EphemeralSshFiles::create(&format_known_hosts_line(ssh, effective_host), auth)?;
+    let args = build_ssh_args(
+        ssh,
+        effective_host,
+        &files.known_hosts_path,
+        &files.identity_paths,
+        remote_cmd,
+    )?;
 
-    let mut cmd = Command::new("ssh");
-    cmd.env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH")
-        .args(&args);
+    let mut cmd = platform::sanitized_command("ssh");
+    cmd.args(&args);
 
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
@@ -240,7 +368,7 @@ pub fn run_ssh(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("failed to launch ssh for {}", admin.host))?;
+        .with_context(|| format!("failed to launch ssh for {effective_host}"))?;
 
     if let Some(payload) = stdin_payload {
         let owned = payload.to_vec();
@@ -262,24 +390,135 @@ pub fn run_ssh(
             Ok(Err(_)) => {}
             Err(_) => bail!("SSH stdin writer thread panicked"),
         }
-        return finish_ssh_output(admin, output);
+        return finish_ssh_output(ssh, effective_host, auth, output);
     }
 
     let output = child.wait_with_output()?;
-    finish_ssh_output(admin, output)
+    finish_ssh_output(ssh, effective_host, auth, output)
 }
 
-fn finish_ssh_output(admin: &AdminSsh, output: std::process::Output) -> Result<SshOutput> {
+/// Launches an interactive SSH session (or remote command) inheriting stdio, using pinned
+/// host-key verification and the vault's ephemeral admin key (trying `previous_private_key`
+/// in the same handshake during rotation, or an explicit `--ssh-key` override).
+pub fn run_ssh_interactive(
+    ssh: &ServerSsh,
+    effective_host: &str,
+    auth: SshAuth<'_>,
+    command: &[String],
+) -> Result<ExitStatus> {
+    let files = EphemeralSshFiles::create(&format_known_hosts_line(ssh, effective_host), auth)?;
+    let args = build_interactive_ssh_args(
+        ssh,
+        effective_host,
+        &files.known_hosts_path,
+        &files.identity_paths,
+        command,
+    )?;
+
+    platform::sanitized_command("ssh")
+        .args(&args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .with_context(|| format!("failed to launch ssh for {effective_host}"))
+}
+
+fn finish_ssh_output(
+    ssh: &ServerSsh,
+    effective_host: &str,
+    auth: SshAuth<'_>,
+    output: std::process::Output,
+) -> Result<SshOutput> {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
+        let stderr_trimmed = stderr.trim();
+        let hint = if matches!(auth, SshAuth::Vault(_))
+            && output.status.code() == Some(255)
+            && stderr_trimmed.contains("Permission denied")
+        {
+            "\n  hint: authorize the vault key (`kinveil admin-key show --public-only`) on the VPS, or bootstrap once with `kinveil deploy --server <id> --ssh-key <path>`"
+        } else {
+            ""
+        };
         bail!(
-            "SSH command on {}:{} exited with {}: {}",
-            admin.host,
-            admin.port,
+            "SSH command on {effective_host}:{} exited with {}: {stderr_trimmed}{hint}",
+            ssh.port,
             output.status,
-            stderr.trim()
         );
     }
     Ok(SshOutput { stdout, stderr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_ssh_files_supports_rotation_keys_and_rejects_missing_override() {
+        let primary = AdminSshKey::generate().expect("generate primary key");
+        let previous = AdminSshKey::generate().expect("generate previous key");
+        let expected_pub = primary.public_key().expect("derive primary pub");
+        let expected_prev_pub = previous.public_key().expect("derive previous pub");
+        let rotated = AdminSshKey {
+            private_key: primary.private_key,
+            previous_private_key: Some(previous.private_key),
+        };
+        let kh_line = format!("203.0.113.10 {expected_pub}\n");
+
+        let (dir_path, key_paths) = {
+            let files = EphemeralSshFiles::create(&kh_line, SshAuth::Vault(&rotated))
+                .expect("create ephemeral ssh files");
+            assert_eq!(files.identity_paths.len(), 2);
+
+            for (path, expected) in [
+                (&files.identity_paths[0], &expected_pub),
+                (&files.identity_paths[1], &expected_prev_pub),
+            ] {
+                let out = platform::sanitized_command("ssh-keygen")
+                    .args(["-y", "-f"])
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("run ssh-keygen -y on ephemeral key");
+                assert!(
+                    out.status.success(),
+                    "OpenSSH failed reading ephemeral private key: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let derived = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    derived.trim().starts_with(expected),
+                    "expected {expected}, got {derived}"
+                );
+            }
+
+            let kh_out = platform::sanitized_command("ssh-keygen")
+                .args(["-F", "203.0.113.10", "-f"])
+                .arg(&files.known_hosts_path)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run ssh-keygen -F on ephemeral known_hosts");
+            assert!(
+                kh_out.status.success(),
+                "OpenSSH failed reading ephemeral known_hosts: {}",
+                String::from_utf8_lossy(&kh_out.stderr)
+            );
+
+            (
+                files._dir.path().to_path_buf(),
+                files.identity_paths.clone(),
+            )
+        };
+
+        for p in &key_paths {
+            assert!(!p.exists(), "ephemeral key must be deleted on drop");
+        }
+        assert!(!dir_path.exists(), "ephemeral dir must be deleted on drop");
+
+        // Missing --ssh-key override must fail closed before spawning ssh.
+        let missing = dir_path.join("does-not-exist");
+        assert!(EphemeralSshFiles::create(&kh_line, SshAuth::IdentityFile(&missing)).is_err());
+    }
 }

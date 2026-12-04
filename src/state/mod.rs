@@ -8,7 +8,7 @@
 //! - User UIDs (`next_uid`) increment monotonically and never reuse deleted `vpnssh<uid>`
 //!   accounts or AmneziaWG `/32` allocations.
 
-pub mod defaults;
+mod defaults;
 
 pub use self::defaults::*;
 
@@ -26,10 +26,11 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{
     derive_ed25519_public_without_comment, derive_x25519_public_awg, derive_x25519_public_reality,
-    generate_awg_obfuscation, generate_awg_psk, generate_hysteria_self_signed_cert,
-    generate_openssh_ed25519, generate_salamander_password, generate_spider_x, generate_token,
-    generate_uuid_v4, generate_x25519_awg_keypair, generate_x25519_reality_keypair,
-    generate_xhttp_path, random_hex,
+    ed25519_fingerprint_from_private, generate_awg_obfuscation_for, generate_awg_psk,
+    generate_hysteria_self_signed_cert, generate_openssh_ed25519, generate_salamander_password,
+    generate_spider_x, generate_token, generate_uuid_v4, generate_x25519_awg_private_key,
+    generate_x25519_reality_private_key, generate_xhttp_path,
+    normalize_unencrypted_ed25519_private_key, random_hex,
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -188,6 +189,20 @@ impl Settings {
         if net.addr() != net.network() {
             bail!("amneziawg.subnet must specify the network address");
         }
+        let allowed_private: [Ipv4Net; 4] = [
+            "10.0.0.0/8".parse().expect("valid static CIDR"),
+            "172.16.0.0/12".parse().expect("valid static CIDR"),
+            "192.168.0.0/16".parse().expect("valid static CIDR"),
+            "100.64.0.0/10".parse().expect("valid static CIDR"),
+        ];
+        if !allowed_private
+            .iter()
+            .any(|parent| parent.contains(&net.network()) && parent.contains(&net.broadcast()))
+        {
+            bail!(
+                "amneziawg.subnet ({net}) must fall within RFC1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) or CGNAT (100.64.0.0/10)"
+            );
+        }
         Ok(net)
     }
 
@@ -256,7 +271,7 @@ pub struct User {
 
 impl User {
     pub fn generate(uid: u32) -> Result<Self> {
-        let (awg_priv, _) = generate_x25519_awg_keypair();
+        let awg_priv = generate_x25519_awg_private_key();
         let (ssh_priv, _) = generate_openssh_ed25519(&format!("vpnssh{uid}"))?;
         Ok(Self {
             uid,
@@ -401,7 +416,11 @@ impl ValueSource {
     }
 }
 
-/// Resolved 2-layer (`config.toml` -> per-server overrides) configuration for one [`Server`].
+/// Resolved effective configuration for one [`Server`].
+///
+/// Protocol enablement, ports, and VLESS camouflage (`sni`, `target`, `xhttp_host`) resolve as
+/// `config.toml` defaults -> per-server overrides; generated per-server values (`vless.xhttp.path`
+/// and `amneziawg.obfuscation.*`) can be overridden fleet-wide from `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveServerConfig {
     pub has_vpn: bool,
@@ -436,6 +455,34 @@ impl EffectiveServerConfig {
             || (self.has_ssh_forwarding && matches!(self.ssh_forwarding_port, 80 | 443));
         !self.is_subscription && !needs_80_or_443
     }
+
+    pub fn summary_sni(&self) -> Option<&str> {
+        if self.has_vless {
+            self.vless_sni.as_ref().map(|(sni, _)| sni.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn summary_ports(&self) -> String {
+        let mut ports = Vec::new();
+        if self.has_vless {
+            ports.push(format!("vless={}/tcp", self.vless_port));
+        }
+        if self.has_hysteria2 {
+            ports.push(format!("hysteria2={}/udp", self.hysteria2_port));
+        }
+        if self.has_amneziawg {
+            ports.push(format!("amneziawg={}/udp", self.amneziawg_port));
+        }
+        if self.is_subscription {
+            ports.push("https=80,443/tcp".to_owned());
+        }
+        if self.has_ssh_forwarding {
+            ports.push(format!("ssh-forwarding={}/tcp", self.ssh_forwarding_port));
+        }
+        ports.join(",")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,15 +498,17 @@ pub struct Server {
     pub public_ipv4: Ipv4Addr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_ipv6: Option<Ipv6Addr>,
-    pub admin_ssh: AdminSsh,
+    pub ssh: ServerSsh,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn: Option<ServerVpn>,
 }
 
 impl Server {
-    /// Resolves effective protocols, ports, VLESS camouflage, and AmneziaWG obfuscation
-    /// across the 2-layer hierarchy (`config.toml` -> per-server overrides).
-    pub fn effective_config(
+    pub fn ssh_host(&self) -> String {
+        self.ssh.effective_host(self.public_ipv4)
+    }
+
+    fn effective_config(
         &self,
         settings: &Settings,
         is_subscription: bool,
@@ -680,7 +729,7 @@ impl Server {
     }
 
     pub fn has_vpn(&self) -> bool {
-        self.vpn.as_ref().is_some_and(|v| v.enabled)
+        self.vpn.is_some()
     }
 
     pub fn roles_list(&self, is_subscription: bool) -> Vec<&'static str> {
@@ -693,53 +742,85 @@ impl Server {
         }
         roles
     }
+}
 
-    pub fn summary_sni(&self, settings: &Settings) -> Option<String> {
-        let eff = self.effective_config(settings, false);
-        if eff.has_vless {
-            eff.vless_sni.map(|(sni, _)| sni)
-        } else {
-            None
-        }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSshKey {
+    pub private_key: SecretString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_private_key: Option<SecretString>,
+}
+
+impl AdminSshKey {
+    pub fn generate() -> Result<Self> {
+        let (private_key, _) = generate_openssh_ed25519("kinveil-admin")?;
+        Ok(Self {
+            private_key,
+            previous_private_key: None,
+        })
     }
 
-    pub fn summary_ports(&self, settings: &Settings, is_subscription: bool) -> String {
-        let eff = self.effective_config(settings, is_subscription);
-        let mut ports = Vec::new();
-        if eff.has_vless {
-            ports.push(format!("vless={}/tcp", eff.vless_port));
-        }
-        if eff.has_hysteria2 {
-            ports.push(format!("hysteria2={}/udp", eff.hysteria2_port));
-        }
-        if eff.has_amneziawg {
-            ports.push(format!("amneziawg={}/udp", eff.amneziawg_port));
-        }
-        if eff.is_subscription {
-            ports.push("https=80,443/tcp".to_owned());
-        }
-        if eff.has_ssh_forwarding {
-            ports.push(format!("ssh-forwarding={}/tcp", eff.ssh_forwarding_port));
-        }
-        ports.join(",")
+    pub fn from_private_key_pem(pem: &str) -> Result<Self> {
+        let private_key = normalize_unencrypted_ed25519_private_key(pem)?;
+        Ok(Self {
+            private_key,
+            previous_private_key: None,
+        })
+    }
+
+    /// Derives `"ssh-ed25519 <base64>"` without any comment.
+    pub fn public_key(&self) -> Result<String> {
+        derive_ed25519_public_without_comment(self.private_key.as_str())
+    }
+
+    /// Formats the canonical `authorized_keys` line (`"ssh-ed25519 <base64> kinveil-admin\n"`).
+    pub fn authorized_key_line(&self) -> Result<String> {
+        Ok(format!("{} kinveil-admin\n", self.public_key()?))
+    }
+
+    /// Derives `"ssh-ed25519 <base64>"` for the previous key when a rotation is pending.
+    pub fn previous_public_key(&self) -> Result<Option<String>> {
+        self.previous_private_key
+            .as_ref()
+            .map(|k| derive_ed25519_public_without_comment(k.as_str()))
+            .transpose()
+    }
+
+    /// Derives `"ssh-ed25519 SHA256:..."` fingerprint for display.
+    pub fn fingerprint(&self) -> Result<String> {
+        ed25519_fingerprint_from_private(self.private_key.as_str())
+    }
+
+    /// Derives `"ssh-ed25519 SHA256:..."` fingerprint for the previous key when pending.
+    pub fn previous_fingerprint(&self) -> Result<Option<String>> {
+        self.previous_private_key
+            .as_ref()
+            .map(|k| ed25519_fingerprint_from_private(k.as_str()))
+            .transpose()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AdminSsh {
-    pub host: String,
+pub struct ServerSsh {
+    /// Optional explicit SSH host override (`None` inherits `Server.public_ipv4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub port: NonZeroU16,
     pub user: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_file: Option<String>,
     pub host_public_key: String,
+}
+
+impl ServerSsh {
+    pub fn effective_host(&self, public_ipv4: Ipv4Addr) -> String {
+        self.host.clone().unwrap_or_else(|| public_ipv4.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerVpn {
-    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocols: Option<BTreeSet<VpnProtocol>>,
     pub traffic: bool,
@@ -756,34 +837,34 @@ impl ServerVpn {
         sni_opt: Option<String>,
         target_opt: Option<String>,
         xhttp_host_opt: Option<String>,
+        obf_overrides: &AwgObfuscationOverrides,
     ) -> Result<Self> {
         let sni = sni_opt
             .map(|s| {
                 let clean = s.trim().to_ascii_lowercase();
-                crate::validate::validate_hostname(&clean, "--vless-sni")?;
+                crate::validate::validate_hostname(&clean, "vpn.vless.sni")?;
                 Ok::<_, anyhow::Error>(clean)
             })
             .transpose()?;
         let target = target_opt
             .map(|t| {
                 let clean = t.trim().to_ascii_lowercase();
-                crate::validate::validate_target_host_port(&clean, "--vless-target")?;
+                crate::validate::validate_target_host_port(&clean, "vpn.vless.target")?;
                 Ok::<_, anyhow::Error>(clean)
             })
             .transpose()?;
         let xhttp_host = xhttp_host_opt
             .map(|h| {
                 let clean = h.trim().to_ascii_lowercase();
-                crate::validate::validate_hostname(&clean, "--vless-xhttp-host")?;
+                crate::validate::validate_hostname(&clean, "vpn.vless.xhttp_host")?;
                 Ok::<_, anyhow::Error>(clean)
             })
             .transpose()?;
-        let (vless_priv, _) = generate_x25519_reality_keypair();
+        let vless_priv = generate_x25519_reality_private_key();
         let (hyst_cert, hyst_key) = generate_hysteria_self_signed_cert(ipv4)?;
-        let (awg_priv, _) = generate_x25519_awg_keypair();
+        let awg_priv = generate_x25519_awg_private_key();
         let ssh_forwarding = ServerSshForwarding::generate(server_id)?;
         Ok(Self {
-            enabled: true,
             protocols: None,
             traffic: false,
             vless: ServerVless {
@@ -804,7 +885,7 @@ impl ServerVpn {
             amneziawg: ServerAmneziaWg {
                 port: None,
                 private_key: awg_priv,
-                obfuscation: generate_awg_obfuscation(),
+                obfuscation: generate_awg_obfuscation_for(obf_overrides),
             },
             ssh_forwarding,
         })
@@ -920,9 +1001,10 @@ pub struct State {
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
     pub next_uid: u32,
-    pub config_toml: String,
+    config_toml: String,
     #[serde(skip)]
-    pub settings: Settings,
+    settings: Settings,
+    pub admin_key: AdminSshKey,
     pub subscription: SubscriptionConfig,
     pub users: BTreeMap<String, User>,
     pub servers: Vec<Server>,
@@ -937,6 +1019,7 @@ struct RawState {
     updated_at: OffsetDateTime,
     next_uid: u32,
     config_toml: String,
+    admin_key: AdminSshKey,
     subscription: SubscriptionConfig,
     users: BTreeMap<String, User>,
     servers: Vec<Server>,
@@ -954,6 +1037,7 @@ impl TryFrom<RawState> for State {
             next_uid: raw.next_uid,
             config_toml: raw.config_toml,
             settings,
+            admin_key: raw.admin_key,
             subscription: raw.subscription,
             users: raw.users,
             servers: raw.servers,
@@ -970,6 +1054,7 @@ impl State {
     pub fn new_with_base_path(domain: String, base_path: impl Into<String>) -> Result<Self> {
         let config_toml = DEFAULT_CONFIG_TOML.to_owned();
         let settings = parse_config_toml(&config_toml)?;
+        let admin_key = AdminSshKey::generate()?;
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             revision: 1,
@@ -977,6 +1062,7 @@ impl State {
             next_uid: 1,
             config_toml,
             settings,
+            admin_key,
             subscription: SubscriptionConfig {
                 domain: domain.trim().to_ascii_lowercase(),
                 base_path: SecretString::from(base_path.into()),
@@ -988,6 +1074,14 @@ impl State {
         })
     }
 
+    pub fn config_toml(&self) -> &str {
+        &self.config_toml
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// Parses `raw` TOML and updates both `config_toml` and hydrated `settings`.
     pub fn set_config_toml(&mut self, raw: impl Into<String>) -> Result<()> {
         let raw = raw.into();
@@ -995,6 +1089,11 @@ impl State {
         self.config_toml = raw;
         self.settings = settings;
         Ok(())
+    }
+
+    /// Resolves effective protocols, ports, camouflage, and obfuscation for `server`.
+    pub fn effective_server_config(&self, server: &Server) -> EffectiveServerConfig {
+        server.effective_config(&self.settings, self.is_subscription_server(&server.id))
     }
 
     pub fn touch(&mut self) {

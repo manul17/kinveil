@@ -2,15 +2,13 @@
 
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 
 use super::args::{CloudflareCommand, SubscriptionCommand};
 use super::secrets::SecretReader;
 use super::{MutationMessage, load_locked_state, mutate_state_and_report};
 use crate::crypto::generate_token;
-use crate::render::caddy::{
-    DEFAULT_PROFILE_TITLE, compile_subscription_routing, format_routing_summary,
-};
+use crate::render::caddy::{compile_subscription_routing, format_routing_summary};
 use crate::state::{CloudflareConfig, SecretString};
 use crate::store::commit_state_mutation;
 use crate::validate::{validate_base_path, validate_cloudflare_zone_and_ttl, validate_hostname};
@@ -24,7 +22,7 @@ pub(super) fn cmd_subscription(
         SubscriptionCommand::Show { routing } => {
             let (_lock, _pass, state) = load_locked_state(state_path, secrets)?;
             let sub = &state.subscription;
-            let cfg = &state.settings.subscription;
+            let cfg = &state.settings().subscription;
             let host = match &sub.server_id {
                 Some(id) => match state.server(id) {
                     Ok(srv) if srv.enabled => format!("{id} ({}, {})", srv.label, srv.public_ipv4),
@@ -33,10 +31,7 @@ pub(super) fn cmd_subscription(
                 },
                 None => "(none assigned)".to_owned(),
             };
-            let title = cfg.profile_title.as_deref().map_or_else(
-                || format!("{DEFAULT_PROFILE_TITLE} (default)"),
-                str::to_owned,
-            );
+            let title = &cfg.profile_title;
             let routing_summary = format_routing_summary(&cfg.routing);
             println!("Subscription configuration:");
             println!("  Domain:          {}", sub.domain);
@@ -124,24 +119,48 @@ pub(super) fn cmd_subscription(
                 let rev = commit_state_mutation(state_path, &mut state, &pass, old_revision)?;
                 println!("Saved Cloudflare DNS config in state (revision={rev}).");
             }
-            CloudflareCommand::Update { zone_id, ttl } => {
-                if zone_id.is_none() && ttl.is_none() {
-                    bail!("specify --zone-id and/or --ttl to update");
+            CloudflareCommand::Update {
+                zone_id,
+                ttl,
+                rotate_token,
+            } => {
+                if zone_id.is_none() && ttl.is_none() && !rotate_token {
+                    bail!("specify --zone-id, --ttl, and/or --rotate-token to update");
                 }
-                mutate_state_and_report(state_path, secrets, move |state| {
-                    let cf = state.subscription.cloudflare.as_mut().ok_or_else(|| {
-                        anyhow!(
-                            "Cloudflare DNS is not configured; run `kinveil subscription cloudflare set --zone-id <id>` first"
-                        )
-                    })?;
-                    if let Some(z) = zone_id {
-                        cf.zone_id = z.trim().to_owned();
-                    }
-                    if let Some(t) = ttl {
-                        cf.ttl = t;
-                    }
-                    Ok(MutationMessage::plain("Updated Cloudflare DNS config"))
-                })?;
+                let clean_zone = zone_id.map(|z| z.trim().to_owned());
+                if let Some(ref z) = clean_zone {
+                    validate_cloudflare_zone_and_ttl(z, ttl.unwrap_or(60))?;
+                } else if let Some(t) = ttl {
+                    validate_cloudflare_zone_and_ttl("00000000000000000000000000000000", t)?;
+                }
+                let (_lock, pass, mut state) = load_locked_state(state_path, secrets)?;
+                if state.subscription.cloudflare.is_none() {
+                    bail!(
+                        "Cloudflare DNS is not configured; run `kinveil subscription cloudflare set --zone-id <id>` first"
+                    );
+                }
+                let new_token = if rotate_token {
+                    Some(secrets.prompt_one("New Cloudflare API token: ")?)
+                } else {
+                    None
+                };
+                let old_revision = state.revision;
+                let cf = state
+                    .subscription
+                    .cloudflare
+                    .as_mut()
+                    .expect("checked cloudflare present");
+                if let Some(z) = clean_zone {
+                    cf.zone_id = z;
+                }
+                if let Some(t) = ttl {
+                    cf.ttl = t;
+                }
+                if let Some(tok) = new_token {
+                    cf.api_token = SecretString::new(tok.trim());
+                }
+                let rev = commit_state_mutation(state_path, &mut state, &pass, old_revision)?;
+                println!("Updated Cloudflare DNS config (revision={rev}).");
             }
             CloudflareCommand::Clear => {
                 mutate_state_and_report(state_path, secrets, |state| {

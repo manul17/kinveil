@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rand::{Rng, RngExt};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -10,7 +10,7 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use ssh_key::private::{Ed25519Keypair, KeypairData};
-use ssh_key::{Algorithm, LineEnding, PrivateKey};
+use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use time::{Duration, OffsetDateTime};
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::{Pem, parse_x509_pem};
@@ -18,7 +18,7 @@ use x509_parser::time::ASN1Time;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-use crate::state::{AwgObfuscation, IntOrRange, SecretString};
+use crate::state::{AwgObfuscation, AwgObfuscationOverrides, IntOrRange, SecretString};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertPins {
@@ -108,13 +108,28 @@ pub fn generate_xhttp_path() -> String {
     format!("/{}", generate_token(12))
 }
 
-pub fn decode_32byte_b64(encoded: &str) -> Result<[u8; 32]> {
+pub fn decode_32byte_standard_b64(encoded: &str) -> Result<[u8; 32]> {
     let raw = STANDARD
         .decode(encoded)
-        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
-        .or_else(|_| URL_SAFE.decode(encoded))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
-        .map_err(|_| anyhow!("invalid 32-byte base64 key"))?;
+        .map_err(|_| anyhow!("invalid 32-byte standard base64 key"))?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| anyhow!("expected 32-byte key"))?;
+    Ok(arr)
+}
+
+pub fn decode_32byte_nonzero_standard_b64(encoded: &str) -> Result<[u8; 32]> {
+    let arr = decode_32byte_standard_b64(encoded)?;
+    if arr.iter().all(|&b| b == 0) {
+        bail!("32-byte key must not be all zeros");
+    }
+    Ok(arr)
+}
+
+pub fn decode_32byte_url_safe_no_pad_b64(encoded: &str) -> Result<[u8; 32]> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| anyhow!("invalid 32-byte base64url (no-pad) key"))?;
     let arr: [u8; 32] = raw
         .try_into()
         .map_err(|_| anyhow!("expected 32-byte key"))?;
@@ -122,60 +137,51 @@ pub fn decode_32byte_b64(encoded: &str) -> Result<[u8; 32]> {
 }
 
 pub fn base64_key_to_hex(encoded: &str) -> Result<String> {
-    let bytes = decode_32byte_b64(encoded)?;
+    let bytes = decode_32byte_standard_b64(encoded)?;
     Ok(hex_encode(&bytes))
 }
 
-fn generate_x25519_raw() -> (StaticSecret, X25519PublicKey) {
+fn generate_x25519_secret() -> StaticSecret {
     let mut raw = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(raw.as_mut());
     // Clamp per RFC 7748 so raw bytes match standard X25519 scalar representation.
     raw[0] &= 248;
     raw[31] &= 127;
     raw[31] |= 64;
-    let secret = StaticSecret::from(*raw);
-    let public = X25519PublicKey::from(&secret);
-    (secret, public)
+    StaticSecret::from(*raw)
 }
 
 pub fn derive_x25519_public_reality(private_b64: &str) -> Result<String> {
-    let priv_bytes = Zeroizing::new(decode_32byte_b64(private_b64)?);
+    let priv_bytes = Zeroizing::new(decode_32byte_url_safe_no_pad_b64(private_b64)?);
+    if priv_bytes.iter().all(|&b| b == 0) {
+        bail!("X25519 private key must not be all zeros");
+    }
     let secret = StaticSecret::from(*priv_bytes);
     let derived = X25519PublicKey::from(&secret);
     Ok(URL_SAFE_NO_PAD.encode(derived.as_bytes()))
 }
 
 pub fn derive_x25519_public_awg(private_b64: &str) -> Result<String> {
-    let priv_bytes = Zeroizing::new(decode_32byte_b64(private_b64)?);
+    let priv_bytes = Zeroizing::new(decode_32byte_standard_b64(private_b64)?);
+    if priv_bytes.iter().all(|&b| b == 0) {
+        bail!("X25519 private key must not be all zeros");
+    }
     let secret = StaticSecret::from(*priv_bytes);
     let derived = X25519PublicKey::from(&secret);
     Ok(STANDARD.encode(derived.as_bytes()))
 }
 
-pub fn generate_x25519_reality_keypair() -> (SecretString, String) {
-    let (secret, public) = generate_x25519_raw();
-    (
-        SecretString::new(URL_SAFE_NO_PAD.encode(secret.to_bytes())),
-        URL_SAFE_NO_PAD.encode(public.as_bytes()),
-    )
+pub fn generate_x25519_reality_private_key() -> SecretString {
+    let secret = generate_x25519_secret();
+    SecretString::new(URL_SAFE_NO_PAD.encode(secret.to_bytes()))
 }
 
-pub fn generate_x25519_awg_keypair() -> (SecretString, String) {
-    let (secret, public) = generate_x25519_raw();
-    (
-        SecretString::new(STANDARD.encode(secret.to_bytes())),
-        STANDARD.encode(public.as_bytes()),
-    )
+pub fn generate_x25519_awg_private_key() -> SecretString {
+    let secret = generate_x25519_secret();
+    SecretString::new(STANDARD.encode(secret.to_bytes()))
 }
 
-fn generate_awg_hpk() -> SecretString {
-    let mut raw = Zeroizing::new([0u8; 32]);
-    rand::rng().fill_bytes(raw.as_mut());
-    SecretString::new(STANDARD.encode(raw.as_ref()))
-}
-
-/// Generates a 32-byte non-zero WireGuard/AmneziaWG pre-shared key encoded in standard Base64.
-pub fn generate_awg_psk() -> SecretString {
+fn generate_nonzero_32byte_b64() -> SecretString {
     let mut raw = Zeroizing::new([0u8; 32]);
     while raw.iter().all(|&b| b == 0) {
         rand::rng().fill_bytes(raw.as_mut());
@@ -183,15 +189,9 @@ pub fn generate_awg_psk() -> SecretString {
     SecretString::new(STANDARD.encode(raw.as_ref()))
 }
 
-pub fn verify_x25519_pair(private_b64: &str, public_b64: &str) -> Result<()> {
-    let priv_bytes = Zeroizing::new(decode_32byte_b64(private_b64)?);
-    let pub_bytes = decode_32byte_b64(public_b64)?;
-    let secret = StaticSecret::from(*priv_bytes);
-    let derived = X25519PublicKey::from(&secret);
-    if derived.as_bytes() != &pub_bytes {
-        bail!("X25519 private key does not match public key");
-    }
-    Ok(())
+/// Generates a 32-byte non-zero WireGuard/AmneziaWG pre-shared key encoded in standard Base64.
+pub fn generate_awg_psk() -> SecretString {
+    generate_nonzero_32byte_b64()
 }
 
 pub fn generate_openssh_ed25519(comment: &str) -> Result<(SecretString, String)> {
@@ -211,6 +211,7 @@ pub fn generate_openssh_ed25519(comment: &str) -> Result<(SecretString, String)>
 }
 
 fn parse_openssh_private_key(priv_pem: &str) -> Result<PrivateKey> {
+    let priv_pem = priv_pem.strip_prefix('\u{feff}').unwrap_or(priv_pem);
     if let Ok(pk) = PrivateKey::from_openssh(priv_pem) {
         return Ok(pk);
     }
@@ -257,6 +258,34 @@ fn parse_unencrypted_ed25519_private_key(priv_pem: &str) -> Result<PrivateKey> {
         bail!("SSH private key must use Ed25519 algorithm");
     }
     Ok(priv_key)
+}
+
+/// Validates an unencrypted OpenSSH Ed25519 private key PEM and returns a canonical LF encoding.
+pub fn normalize_unencrypted_ed25519_private_key(priv_pem: &str) -> Result<SecretString> {
+    let priv_key = parse_unencrypted_ed25519_private_key(priv_pem)?;
+    let canonical = priv_key
+        .to_openssh(LineEnding::LF)
+        .map_err(|e| anyhow!("failed to encode OpenSSH private key: {e}"))?;
+    Ok(SecretString::new(canonical.as_str()))
+}
+
+/// Formats `"<algorithm> SHA256:<fingerprint>"` for an OpenSSH public key line.
+pub fn openssh_public_key_fingerprint(openssh_pub: &str) -> String {
+    match PublicKey::from_openssh(openssh_pub.trim()) {
+        Ok(pk) => format!("{} {}", pk.algorithm(), pk.fingerprint(HashAlg::Sha256)),
+        Err(_) => "<invalid>".to_owned(),
+    }
+}
+
+/// Derives `"<algorithm> SHA256:<fingerprint>"` from an unencrypted OpenSSH Ed25519 private key.
+pub fn ed25519_fingerprint_from_private(priv_pem: &str) -> Result<String> {
+    let priv_key = parse_unencrypted_ed25519_private_key(priv_pem)?;
+    let pub_key = priv_key.public_key();
+    Ok(format!(
+        "{} {}",
+        pub_key.algorithm(),
+        pub_key.fingerprint(HashAlg::Sha256)
+    ))
 }
 
 /// Derive `"ssh-ed25519 <base64>"` without any OpenSSH comment.
@@ -335,10 +364,6 @@ pub fn parse_hysteria_cert_info(cert_pem: &str) -> Result<HysteriaCertInfo> {
     })
 }
 
-pub fn parse_cert_pins_only(cert_pem: &str) -> Result<CertPins> {
-    Ok(parse_hysteria_cert_info(cert_pem)?.pins)
-}
-
 pub fn parse_and_verify_hysteria_cert(
     cert_pem: &str,
     key_pem: &str,
@@ -395,30 +420,111 @@ pub fn parse_and_verify_hysteria_cert(
     Ok(compute_cert_pins(&pem.contents, cert.public_key().raw))
 }
 
-pub fn generate_awg_obfuscation() -> AwgObfuscation {
-    let mut rng = rand::rng();
-    let jc = rng.random_range(4..=8);
-    let jmin = rng.random_range(50..=100);
-    let jmax = rng.random_range((jmin + 80)..=250);
+fn awg_s1_s2_compatible(s1: u16, s2: u16) -> bool {
+    u32::from(s1) + 148 != u32::from(s2) + 92 && u32::from(s1) + 24 != u32::from(s2)
+}
 
-    let s1 = rng.random_range(16..=150);
-    let s2 = loop {
-        let cand = rng.random_range(16..=150);
-        if u32::from(s1) + 148 != u32::from(cand) + 92 && u32::from(s1) + 24 != u32::from(cand) {
-            break cand;
-        }
-    };
-    let s3 = rng.random_range(16..=150);
-    let s4 = rng.random_range(16..=150);
-
-    let mut headers = Vec::with_capacity(4);
-    while headers.len() < 4 {
-        let h: u32 = rng.random_range(100_000_000..=2_100_000_000);
-        if !headers.contains(&h) {
-            headers.push(h);
+fn pick_non_overlapping_header(rng: &mut impl Rng, occupied: &[(u32, u32)]) -> u32 {
+    let overlaps = |v: u32| occupied.iter().any(|&(lo, hi)| v >= lo && v <= hi);
+    for _ in 0..64 {
+        let cand: u32 = rng.random_range(100_000_000..=2_100_000_000);
+        if !overlaps(cand) {
+            return cand;
         }
     }
-    headers.sort_unstable();
+    let mut sorted = occupied.to_vec();
+    sorted.sort_unstable();
+    let mut probe = 1u32;
+    for (lo, hi) in sorted {
+        if probe < lo {
+            return probe;
+        }
+        if hi == u32::MAX {
+            break;
+        }
+        probe = probe.max(hi + 1);
+    }
+    probe
+}
+
+pub fn generate_awg_obfuscation_for(overrides: &AwgObfuscationOverrides) -> AwgObfuscation {
+    let mut rng = rand::rng();
+    let jc = overrides.jc.unwrap_or_else(|| rng.random_range(4..=8));
+    let (jmin, jmax) = match (overrides.jmin, overrides.jmax) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        (Some(lo), None) => {
+            let hi_lo = lo.saturating_add(80).min(1280).max(lo);
+            let hi_hi = lo.saturating_add(200).min(1280).max(hi_lo);
+            (lo, rng.random_range(hi_lo..=hi_hi))
+        }
+        (None, Some(hi)) => {
+            let lo_hi = hi.clamp(1, 100);
+            let lo_lo = 50u16.min(lo_hi);
+            (rng.random_range(lo_lo..=lo_hi), hi)
+        }
+        (None, None) => {
+            let jmin = rng.random_range(50..=100);
+            let jmax = rng.random_range((jmin + 80)..=250);
+            (jmin, jmax)
+        }
+    };
+
+    let (s1, s2) = match (overrides.s1, overrides.s2) {
+        (Some(s1), Some(s2)) => (s1, s2),
+        (Some(s1), None) => {
+            let s2 = loop {
+                let cand = rng.random_range(16..=150);
+                if awg_s1_s2_compatible(s1, cand) {
+                    break cand;
+                }
+            };
+            (s1, s2)
+        }
+        (None, Some(s2)) => {
+            let s1 = loop {
+                let cand = rng.random_range(16..=150);
+                if awg_s1_s2_compatible(cand, s2) {
+                    break cand;
+                }
+            };
+            (s1, s2)
+        }
+        (None, None) => {
+            let s1 = rng.random_range(16..=150);
+            let s2 = loop {
+                let cand = rng.random_range(16..=150);
+                if awg_s1_s2_compatible(s1, cand) {
+                    break cand;
+                }
+            };
+            (s1, s2)
+        }
+    };
+    let s3 = overrides.s3.unwrap_or_else(|| rng.random_range(16..=150));
+    let s4 = overrides.s4.unwrap_or_else(|| rng.random_range(16..=150));
+
+    let override_headers = [&overrides.h1, &overrides.h2, &overrides.h3, &overrides.h4];
+    let mut occupied: Vec<(u32, u32)> = override_headers
+        .iter()
+        .filter_map(|opt| opt.as_ref().and_then(|v| v.bounds("h").ok()))
+        .collect();
+    let any_h_override = override_headers.iter().any(|opt| opt.is_some());
+
+    let mut chosen = [0u32; 4];
+    for (slot, ovr) in chosen.iter_mut().zip(override_headers.iter()) {
+        if ovr.is_none() {
+            let h = pick_non_overlapping_header(&mut rng, &occupied);
+            occupied.push((h, h));
+            *slot = h;
+        }
+    }
+    if !any_h_override {
+        chosen.sort_unstable();
+    }
+    let h1 = overrides.h1.clone().unwrap_or(IntOrRange::Int(chosen[0]));
+    let h2 = overrides.h2.clone().unwrap_or(IntOrRange::Int(chosen[1]));
+    let h3 = overrides.h3.clone().unwrap_or(IntOrRange::Int(chosen[2]));
+    let h4 = overrides.h4.clone().unwrap_or(IntOrRange::Int(chosen[3]));
 
     let pad_lo = rng.random_range(12..=24);
     let pad_hi = rng.random_range((pad_lo + 16)..=(pad_lo + 36));
@@ -432,16 +538,16 @@ pub fn generate_awg_obfuscation() -> AwgObfuscation {
         s2,
         s3,
         s4,
-        h1: IntOrRange::Int(headers[0]),
-        h2: IntOrRange::Int(headers[1]),
-        h3: IntOrRange::Int(headers[2]),
-        h4: IntOrRange::Int(headers[3]),
+        h1,
+        h2,
+        h3,
+        h4,
         i1: format!("<r {cps_len}>"),
         i2: None,
         i3: None,
         i4: None,
         i5: None,
-        header_protection_key: generate_awg_hpk(),
+        header_protection_key: generate_nonzero_32byte_b64(),
         content_padding_addition: IntOrRange::Range(format!("{pad_lo}-{pad_hi}")),
     }
 }

@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use serde_json::{Map, Value};
 
-use crate::crypto::parse_cert_pins_only;
+use crate::crypto::parse_hysteria_cert_info;
 use crate::render::amneziawg::render_client_ini;
 use crate::render::format_authority;
 use crate::state::{State, User};
@@ -90,8 +90,8 @@ pub fn render_subscription_lines_for_server(
     }
 
     let mut links = Vec::new();
-    let vless_cfg = &state.settings.vless;
-    let hyst_cfg = &state.settings.hysteria2;
+    let vless_cfg = &state.settings().vless;
+    let hyst_cfg = &state.settings().hysteria2;
     if hyst_cfg.alpn.is_empty() {
         bail!("hysteria2.alpn must not be empty");
     }
@@ -105,8 +105,7 @@ pub fn render_subscription_lines_for_server(
             .vpn
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("server {} missing vpn block", server.id))?;
-        let eff =
-            server.effective_config(&state.settings, state.is_subscription_server(&server.id));
+        let eff = state.effective_server_config(server);
 
         // 1. VLESS REALITY XHTTP links (stream-up, packet-up)
         let mut vless_modes = Vec::new();
@@ -184,7 +183,7 @@ pub fn render_subscription_lines_for_server(
         // 2. Hysteria2 link
         if eff.has_hysteria2 {
             let hyst = &vpn.hysteria2;
-            let pins = parse_cert_pins_only(&hyst.cert_pem)?;
+            let pins = parse_hysteria_cert_info(&hyst.cert_pem)?.pins;
             let sni = server.public_ipv4.to_string();
             let hyst_authority =
                 format_authority(&server.public_ipv4.to_string(), eff.hysteria2_port);
@@ -234,7 +233,7 @@ pub fn render_subscription_lines_for_server(
             .iter()
             .filter(|s| server_filter.is_none_or(|only| s.id == only) && s.enabled)
         {
-            let eff = server.effective_config(&state.settings, false);
+            let eff = state.effective_server_config(server);
             if !eff.has_ssh_forwarding {
                 continue;
             }
@@ -266,8 +265,7 @@ pub fn render_subscription_lines_for_server(
         let any_ssh = state.servers.iter().any(|s| {
             server_filter.is_none_or(|only| s.id == only)
                 && s.enabled
-                && s.effective_config(&state.settings, false)
-                    .has_ssh_forwarding
+                && state.effective_server_config(s).has_ssh_forwarding
         });
         if any_ssh && variant == SubVariant::Happ {
             return Ok(Vec::new());

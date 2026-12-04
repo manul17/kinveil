@@ -10,7 +10,7 @@ use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::deploy::remote::remote_bash_stdin_cmd;
-use crate::deploy::ssh::{run_ssh, shell_single_quote};
+use crate::deploy::ssh::{SshAuth, run_ssh, shell_single_quote};
 use crate::render::caddy::compile_subscription_routing;
 use crate::render::subscriptions::{SubVariant, render_subscription_body};
 use crate::state::{Server, State};
@@ -121,7 +121,7 @@ fn direct_ip_https_get(
 /// Probe whether the local host can route UDP packets to a target IPv6 address.
 /// Returns `false` only on explicit network-unreachable / addr-not-available errors
 /// so unexpected local socket errors still surface during verification.
-pub fn has_local_ipv6_route(target: Ipv6Addr) -> bool {
+fn has_local_ipv6_route(target: Ipv6Addr) -> bool {
     let Ok(sock) = UdpSocket::bind("[::]:0") else {
         return false;
     };
@@ -177,7 +177,7 @@ fn verify_https_subscriptions_on_ip(
         }
     }
 
-    let compiled_routing = compile_subscription_routing(&state.settings.subscription.routing)?;
+    let compiled_routing = compile_subscription_routing(&state.settings().subscription.routing)?;
     let mut checked = 0usize;
     for (idx, &(name, user)) in enabled_users.iter().enumerate() {
         let path = format!(
@@ -286,14 +286,14 @@ pub fn verify_https_subscriptions(state: &State, max_wait: Duration) -> Result<u
     Ok(checked_v4)
 }
 
-pub fn probe_tcp_port(ip: IpAddr, port: u16, timeout: Duration) -> Result<()> {
+fn probe_tcp_port(ip: IpAddr, port: u16, timeout: Duration) -> Result<()> {
     let addr = SocketAddr::new(ip, port);
     TcpStream::connect_timeout(&addr, timeout)?;
     Ok(())
 }
 
 pub fn collect_expected_tcp_ports(state: &State, server: &Server) -> Vec<(u16, &'static str)> {
-    let eff = server.effective_config(&state.settings, state.is_subscription_server(&server.id));
+    let eff = state.effective_server_config(server);
     let mut ports = Vec::new();
     if eff.has_vless {
         ports.push((eff.vless_port, "vless"));
@@ -450,7 +450,7 @@ pub fn check_external(state: &State, filter_server: Option<&str>) -> Result<Vec<
 pub fn build_ssh_probe_script(state: &State, server: &Server) -> String {
     use std::fmt::Write as _;
 
-    let eff = server.effective_config(&state.settings, state.is_subscription_server(&server.id));
+    let eff = state.effective_server_config(server);
     let mut units = Vec::new();
     if eff.has_xray {
         units.push("kinveil-xray.service");
@@ -461,7 +461,7 @@ pub fn build_ssh_probe_script(state: &State, server: &Server) -> String {
     if eff.has_ssh_forwarding {
         units.push("kinveil-ssh.service");
     }
-    if eff.has_any_vpn_protocol && state.settings.firewall.auto_update_active() {
+    if eff.has_any_vpn_protocol && state.settings().firewall.auto_update_active() {
         units.push("kinveil-firewall-update.timer");
     }
     if eff.has_traffic {
@@ -604,8 +604,15 @@ pub fn check_remote_ssh(state: &State, filter_server: Option<&str>) -> Result<Ve
                         );
                     }
                     let script = build_ssh_probe_script(state, server);
-                    let remote_cmd = remote_bash_stdin_cmd(&server.admin_ssh.user);
-                    match run_ssh(&server.admin_ssh, remote_cmd, Some(script.as_bytes())) {
+                    let remote_cmd = remote_bash_stdin_cmd(&server.ssh.user);
+                    let host = server.ssh_host();
+                    match run_ssh(
+                        &server.ssh,
+                        &host,
+                        SshAuth::Vault(&state.admin_key),
+                        remote_cmd,
+                        Some(script.as_bytes()),
+                    ) {
                         Ok(out) => parse_ssh_probe_output(&server.id, &out.stdout),
                         Err(e) => CheckRow::new(
                             format!("{} (ssh)", server.id),

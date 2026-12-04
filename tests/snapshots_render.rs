@@ -16,7 +16,7 @@ use kinveil::render::ssh_forwarding::{render_authorized_keys, render_sshd_config
 use kinveil::render::subscriptions::{SubVariant, render_subscription_body};
 use kinveil::render::xray::render_xray_config;
 use kinveil::state::{
-    AdminSsh, AwgObfuscation, IntOrRange, SecretString, Server, ServerAmneziaWg, ServerHysteria2,
+    AwgObfuscation, IntOrRange, SecretString, Server, ServerAmneziaWg, ServerHysteria2, ServerSsh,
     ServerSshForwarding, ServerVless, ServerVpn, State, User, UserAmneziaWg, UserHysteria2,
     UserSshForwarding, UserVless, VpnProtocol,
 };
@@ -239,15 +239,13 @@ fn deterministic_state() -> State {
             note: None,
             public_ipv4: Ipv4Addr::new(198, 51, 100, 10),
             public_ipv6: Some("2001:db8::10".parse::<Ipv6Addr>().unwrap()),
-            admin_ssh: AdminSsh {
-                host: "198.51.100.10".to_owned(),
+            ssh: ServerSsh {
+                host: None,
                 port: NonZeroU16::new(2220).unwrap(),
                 user: "root".to_owned(),
-                identity_file: None,
                 host_public_key: ADMIN_HOST_PUB.to_owned(),
             },
             vpn: Some(ServerVpn {
-                enabled: true,
                 protocols: None,
                 traffic: false,
                 vless: ServerVless {
@@ -284,15 +282,13 @@ fn deterministic_state() -> State {
             note: None,
             public_ipv4: Ipv4Addr::new(198, 51, 100, 11),
             public_ipv6: None,
-            admin_ssh: AdminSsh {
-                host: "198.51.100.11".to_owned(),
+            ssh: ServerSsh {
+                host: None,
                 port: NonZeroU16::new(2220).unwrap(),
                 user: "root".to_owned(),
-                identity_file: None,
                 host_public_key: ADMIN_HOST_PUB.to_owned(),
             },
             vpn: Some(ServerVpn {
-                enabled: true,
                 protocols: Some(BTreeSet::from([
                     VpnProtocol::Vless,
                     VpnProtocol::Hysteria2,
@@ -333,11 +329,10 @@ fn deterministic_state() -> State {
             note: None,
             public_ipv4: Ipv4Addr::new(198, 51, 100, 12),
             public_ipv6: None,
-            admin_ssh: AdminSsh {
-                host: "198.51.100.12".to_owned(),
+            ssh: ServerSsh {
+                host: None,
                 port: NonZeroU16::new(2220).unwrap(),
                 user: "root".to_owned(),
-                identity_file: None,
                 host_public_key: ADMIN_HOST_PUB.to_owned(),
             },
             vpn: None,
@@ -399,10 +394,7 @@ fn render_snapshots() {
 
     assert_snapshot!("uapi_srv1", render_server_uapi(&state, srv1).unwrap());
     assert_snapshot!("apply_uapi_sh", render_apply_script(&state).unwrap());
-    assert_snapshot!(
-        "sshd_config_srv1",
-        render_sshd_config(&state, srv1).unwrap()
-    );
+    assert_snapshot!("sshd_config_srv1", render_sshd_config(&state, srv1));
     let auth_keys = render_authorized_keys(&state)
         .unwrap()
         .into_iter()

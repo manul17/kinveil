@@ -6,24 +6,134 @@ pub mod ssh;
 pub mod traffic;
 pub mod verify;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::deploy::artifacts::{
-    RuntimeArtifacts, has_prebuilt_awg_source, inspect_artifact_status, prepare_artifacts,
-};
+use crate::deploy::artifacts::{RuntimeArtifacts, inspect_artifact_status, prepare_artifacts};
 use crate::deploy::cloudflare::sync_subscription_dns;
 use crate::deploy::lists::resolve_firewall_lists;
 use crate::deploy::remote::{
     BundleOptions, build_disabled_server_bundle, build_server_bundle, remote_retire_caddy_cmd,
     remote_stage_and_exec_cmd,
 };
-use crate::deploy::ssh::run_ssh;
+use crate::deploy::ssh::{SshAuth, run_ssh};
 use crate::deploy::verify::verify_https_subscriptions;
 use crate::render::ResolvedFirewallLists;
-use crate::state::{AdminSsh, Server, State};
-use crate::validate::validate_for_deploy;
+use crate::state::{Server, State};
+use crate::validate::{validate_existing_ssh_identity_file, validate_for_deploy};
+
+const MAX_HTTP_REDIRECTS: usize = 10;
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        bail!("redirect response missing Location URL");
+    }
+    let loc_lower = loc.to_ascii_lowercase();
+    if loc_lower.starts_with("https://") || loc_lower.starts_with("http://") {
+        return Ok(loc.to_owned());
+    }
+    if let Some((scheme_prefix, _)) = loc.split_once(':')
+        && !scheme_prefix.is_empty()
+        && scheme_prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        bail!("unsupported redirect URL scheme '{scheme_prefix}'");
+    }
+    let uri: ureq::http::Uri = current_url
+        .parse()
+        .map_err(|e| anyhow!("invalid current URL '{current_url}': {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| anyhow!("missing scheme in '{current_url}'"))?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow!("missing authority in '{current_url}'"))?
+        .as_str();
+    if loc.starts_with("//") {
+        return Ok(format!("{scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{scheme}://{authority}{loc}"));
+    }
+    if loc.starts_with('?') {
+        return Ok(format!("{scheme}://{authority}{}{loc}", uri.path()));
+    }
+    let base_path = uri.path();
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    Ok(format!("{scheme}://{authority}{dir}{loc}"))
+}
+
+/// Downloads bytes from `url` with bounded response size and SSRF-validated redirects.
+/// When `https_only` is `true`, both the initial URL and every redirect target must satisfy
+/// [`crate::validate::validate_https_url`].
+pub(crate) fn fetch_url_bytes(
+    url: &str,
+    max_bytes: u64,
+    https_only: bool,
+    label: &str,
+) -> Result<Vec<u8>> {
+    fetch_url_bytes_checked(url, max_bytes, https_only, https_only, https_only, label)
+}
+
+fn fetch_url_bytes_checked(
+    url: &str,
+    max_bytes: u64,
+    https_only: bool,
+    validate_initial: bool,
+    validate_redirects: bool,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(https_only)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+
+    let mut current = url.to_owned();
+    for hop in 0..=MAX_HTTP_REDIRECTS {
+        if (hop == 0 && validate_initial) || (hop > 0 && validate_redirects) {
+            crate::validate::validate_https_url(&current, label)?;
+        }
+        let mut resp = agent
+            .get(&current)
+            .call()
+            .with_context(|| format!("failed downloading {label} from {current}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let loc = resp
+                .headers()
+                .get("location")
+                .ok_or_else(|| {
+                    anyhow!("{label} redirect ({status}) from {current} missing Location header")
+                })?
+                .to_str()
+                .map_err(|_| {
+                    anyhow!("{label} redirect from {current} has non-UTF-8 Location header")
+                })?;
+            current = resolve_redirect_url(&current, loc)?;
+            continue;
+        }
+        if !status.is_success() {
+            bail!("failed downloading {label} from {current}: HTTP {status}");
+        }
+        return resp
+            .body_mut()
+            .with_config()
+            .limit(max_bytes)
+            .read_to_vec()
+            .with_context(|| format!("failed reading {label} body from {current}"));
+    }
+    bail!("too many redirects (> {MAX_HTTP_REDIRECTS}) downloading {label} from {url}");
+}
 
 #[derive(Debug, Clone, Copy)]
 struct RemotePreflight {
@@ -33,9 +143,14 @@ struct RemotePreflight {
     has_managed_sub: bool,
 }
 
-fn check_remote_state(admin: &AdminSsh, artifacts: &RuntimeArtifacts) -> RemotePreflight {
+fn check_remote_state(
+    server: &Server,
+    auth: SshAuth<'_>,
+    artifacts: &RuntimeArtifacts,
+) -> RemotePreflight {
     let cmd = "sh -c 'for p in /usr/local/lib/kinveil/xray/xray /usr/local/lib/kinveil/awg/amneziawg-go; do [ -x \"$p\" ] && sha256sum \"$p\" || true; done; for p in /usr/local/lib/kinveil/xray/geoip.dat /usr/local/lib/kinveil/xray/geosite.dat; do [ -f \"$p\" ] && sha256sum \"$p\" || true; done; [ -f /etc/kinveil/.managed-sub ] && echo MANAGED_SUB || true'";
-    let Ok(out) = run_ssh(admin, cmd, None) else {
+    let host = server.ssh_host();
+    let Ok(out) = run_ssh(&server.ssh, &host, auth, cmd, None) else {
         return RemotePreflight {
             need_xray_bin: true,
             need_geodata: true,
@@ -84,7 +199,10 @@ fn check_remote_state(admin: &AdminSsh, artifacts: &RuntimeArtifacts) -> RemoteP
     }
 }
 
-fn deploy_bundles_parallel<'a>(bundles: &'a [(&'a Server, Vec<u8>)]) -> Vec<(&'a str, Result<()>)> {
+fn deploy_bundles_parallel<'a>(
+    bundles: &'a [(&'a Server, Vec<u8>)],
+    auth: SshAuth<'_>,
+) -> Vec<(&'a str, Result<()>)> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = bundles
             .iter()
@@ -92,8 +210,9 @@ fn deploy_bundles_parallel<'a>(bundles: &'a [(&'a Server, Vec<u8>)]) -> Vec<(&'a
                 let server = *server;
                 let bundle = bundle.as_slice();
                 scope.spawn(move || {
-                    let cmd = remote_stage_and_exec_cmd(&server.admin_ssh.user);
-                    let res = run_ssh(&server.admin_ssh, &cmd, Some(bundle)).map(|_| ());
+                    let cmd = remote_stage_and_exec_cmd(&server.ssh.user);
+                    let host = server.ssh_host();
+                    let res = run_ssh(&server.ssh, &host, auth, &cmd, Some(bundle)).map(|_| ());
                     (server.id.as_str(), res)
                 })
             })
@@ -111,6 +230,7 @@ pub struct DeployOptions {
     pub server_filter: Option<String>,
     pub skip_dns: bool,
     pub takeover: bool,
+    pub ssh_key_override: Option<PathBuf>,
 }
 
 pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
@@ -121,7 +241,11 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
     {
         bail!("unknown server id '{id}'");
     }
+    if let Some(ref key_path) = opts.ssh_key_override {
+        validate_existing_ssh_identity_file(key_path, "--ssh-key")?;
+    }
 
+    let settings = state.settings();
     let enabled_users = state.users.values().filter(|u| u.enabled).count();
     let sub_server = state
         .active_subscription_server()
@@ -130,42 +254,57 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
         .server_filter
         .as_deref()
         .is_none_or(|only| only == sub_server.id);
-    let need_xray = state.servers.iter().any(|s| {
-        opts.server_filter
-            .as_deref()
-            .is_none_or(|only| s.id == only)
-            && s.enabled
-            && s.effective_config(&state.settings, false).has_xray
-    });
-    let need_any_vpn = state.servers.iter().any(|s| {
-        opts.server_filter
-            .as_deref()
-            .is_none_or(|only| s.id == only)
-            && s.enabled
-            && s.effective_config(&state.settings, false)
-                .has_any_vpn_protocol
-    });
-    let need_xray_geodata = need_xray && state.settings.firewall.needs_xray_geodata();
-    let need_country_geoip = need_any_vpn && state.settings.firewall.needs_country_geoip();
+
+    let in_scope_servers: Vec<&Server> = state
+        .servers
+        .iter()
+        .filter(|s| {
+            opts.server_filter
+                .as_deref()
+                .is_none_or(|only| s.id == only)
+        })
+        .collect();
+    let enabled_servers: Vec<&Server> = in_scope_servers
+        .iter()
+        .copied()
+        .filter(|s| s.enabled)
+        .collect();
+
+    let mut need_xray = false;
+    let mut need_any_vpn = false;
+    let mut need_awg = false;
+    for s in &enabled_servers {
+        let eff = state.effective_server_config(s);
+        need_xray |= eff.has_xray;
+        need_any_vpn |= eff.has_any_vpn_protocol;
+        need_awg |= eff.has_amneziawg;
+    }
+    let need_xray_geodata = need_xray && settings.firewall.needs_xray_geodata();
+    let need_country_geoip = need_any_vpn && settings.firewall.needs_country_geoip();
     let need_geodata_any = need_xray_geodata || need_country_geoip;
-    let need_awg = state.servers.iter().any(|s| {
-        opts.server_filter
-            .as_deref()
-            .is_none_or(|only| s.id == only)
-            && s.enabled
-            && s.effective_config(&state.settings, false).has_amneziawg
-    });
 
     if opts.dry_run {
-        let art = inspect_artifact_status(
-            &state.settings.artifacts,
-            need_xray_geodata,
-            need_country_geoip,
-        )?;
+        let art =
+            inspect_artifact_status(&settings.artifacts, need_xray_geodata, need_country_geoip)?;
         println!("DRY RUN — no remote SSH, DNS, or HTTP calls will be made.");
         println!("State revision: {} ({})", state.revision, state.updated_at);
         println!("Enabled users: {enabled_users}");
-        if state.settings.artifacts.has_overrides() {
+        match &opts.ssh_key_override {
+            Some(path) => println!("Admin SSH auth: transient --ssh-key ({})", path.display()),
+            None => {
+                let fp = state
+                    .admin_key
+                    .fingerprint()
+                    .unwrap_or_else(|_| "<invalid>".to_owned());
+                let rot = if state.admin_key.previous_private_key.is_some() {
+                    " (+ previous key fallback pending rotation)"
+                } else {
+                    ""
+                };
+                println!("Admin SSH auth: vault key ({fp}){rot}");
+            }
+        }
+        if settings.artifacts.has_overrides() {
             println!("Artifact overrides: configured in [artifacts]");
         }
         println!(
@@ -195,16 +334,16 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
             );
         }
         if need_any_vpn
-            && (state.settings.firewall.has_dynamic_ip_lists()
-                || !state.settings.firewall.xray.block_domain_lists.is_empty())
+            && (settings.firewall.has_dynamic_ip_lists()
+                || !settings.firewall.xray.block_domain_lists.is_empty())
         {
             println!(
                 "Firewall blocklists: countries=[{}], ip_lists={}, domain_lists={}, auto_update={}",
-                state.settings.firewall.block_countries.join(","),
-                state.settings.firewall.block_ip_lists.len(),
-                state.settings.firewall.xray.block_domain_lists.len(),
-                if state.settings.firewall.auto_update_active() {
-                    format!("{}h", state.settings.firewall.auto_update.interval_hours)
+                settings.firewall.block_countries.join(","),
+                settings.firewall.block_ip_lists.len(),
+                settings.firewall.xray.block_domain_lists.len(),
+                if settings.firewall.auto_update_active() {
+                    format!("{}h", settings.firewall.auto_update.interval_hours)
                 } else {
                     "disabled".to_owned()
                 }
@@ -216,32 +355,21 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
                 "not required"
             } else if art.awg_cached {
                 "cached"
-            } else if has_prebuilt_awg_source(&state.settings.artifacts) {
-                "needs download"
             } else {
-                "needs local Go build"
+                "needs download"
             },
             art.awg_path.display()
         );
-        for s in &state.servers {
-            if let Some(only) = &opts.server_filter
-                && s.id != *only
-            {
-                continue;
-            }
-            let is_sub = state.is_subscription_server(&s.id);
-            let roles = s.roles_list(is_sub);
+        for s in &in_scope_servers {
+            let eff = state.effective_server_config(s);
+            let roles = s.roles_list(eff.is_subscription);
             if s.enabled {
-                let ports = s.summary_ports(&state.settings, is_sub);
-                let sni_note = s
-                    .summary_sni(&state.settings)
+                let ports = eff.summary_ports();
+                let sni_note = eff
+                    .summary_sni()
                     .map(|sni| format!(" sni={sni}"))
                     .unwrap_or_default();
-                let traffic_note = if s.effective_config(&state.settings, is_sub).has_traffic {
-                    " traffic=on"
-                } else {
-                    ""
-                };
+                let traffic_note = if eff.has_traffic { " traffic=on" } else { "" };
                 println!(
                     "  [DEPLOY] {} ({}, {}) roles=[{}] ports=[{}]{}{} ssh={}:{}",
                     s.id,
@@ -251,12 +379,12 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
                     ports,
                     sni_note,
                     traffic_note,
-                    s.admin_ssh.host,
-                    s.admin_ssh.port.get()
+                    s.ssh_host(),
+                    s.ssh.port.get()
                 );
             } else {
                 println!(
-                    "  [RETIRE] {} ({}, {}) enabled=false -> stop VPN/sub units if reachable",
+                    "  [RETIRE] {} ({}, {}) enabled=false -> stop VPN/sub units and sync admin SSH key if reachable",
                     s.id, s.label, s.public_ipv4
                 );
             }
@@ -285,28 +413,18 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
         need_xray_geodata,
         need_country_geoip,
         need_awg,
-        &state.settings.artifacts,
+        &settings.artifacts,
     )?;
     let fw_lists = if need_any_vpn {
-        resolve_firewall_lists(&state.settings.firewall, &artifacts.geoip_bytes)?
+        resolve_firewall_lists(&settings.firewall, &artifacts.geoip_bytes)?
     } else {
         ResolvedFirewallLists::default()
     };
 
-    let in_scope_servers: Vec<&Server> = state
-        .servers
-        .iter()
-        .filter(|s| {
-            opts.server_filter
-                .as_deref()
-                .is_none_or(|only| s.id == only)
-        })
-        .collect();
-    let enabled_servers: Vec<&Server> = in_scope_servers
-        .iter()
-        .copied()
-        .filter(|s| s.enabled)
-        .collect();
+    let ssh_auth = opts
+        .ssh_key_override
+        .as_deref()
+        .map_or(SshAuth::Vault(&state.admin_key), SshAuth::IdentityFile);
 
     let preflights: Vec<RemotePreflight> = std::thread::scope(|scope| {
         let handles: Vec<_> = enabled_servers
@@ -315,10 +433,9 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
                 let server = *server;
                 let artifacts = &artifacts;
                 scope.spawn(move || {
-                    let is_sub = state.is_subscription_server(&server.id);
-                    let eff = server.effective_config(&state.settings, is_sub);
-                    if eff.has_xray || eff.has_amneziawg || !is_sub {
-                        check_remote_state(&server.admin_ssh, artifacts)
+                    let eff = state.effective_server_config(server);
+                    if eff.has_xray || eff.has_amneziawg || !eff.is_subscription {
+                        check_remote_state(server, ssh_auth, artifacts)
                     } else {
                         RemotePreflight {
                             need_xray_bin: false,
@@ -343,8 +460,7 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
 
     for (server, preflight) in enabled_servers.iter().zip(preflights.iter()) {
         let server = *server;
-        let is_sub = state.is_subscription_server(&server.id);
-        let eff = server.effective_config(&state.settings, is_sub);
+        let eff = state.effective_server_config(server);
         let defer_caddy = eff.should_defer_caddy_retire();
         let bundle = build_server_bundle(
             state,
@@ -360,7 +476,7 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
             },
         )
         .with_context(|| format!("failed building deploy bundle for {}", server.id))?;
-        if !is_sub {
+        if !eff.is_subscription {
             if defer_caddy && preflight.has_managed_sub {
                 non_sub_servers_for_deferred_caddy_check.push(server);
             }
@@ -380,7 +496,7 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
     let mut server_results: Vec<(String, String)> = Vec::new();
 
     // 1. Converge non-subscription exit nodes before updating DNS or publishing subscriptions.
-    for (server_id, res) in deploy_bundles_parallel(&non_sub_bundles) {
+    for (server_id, res) in deploy_bundles_parallel(&non_sub_bundles, ssh_auth) {
         match res {
             Ok(()) => server_results.push((server_id.to_owned(), "OK".to_owned())),
             Err(e) => {
@@ -412,7 +528,7 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
     };
 
     // 3. Deploy the subscription host now that VPN nodes and DNS are converged.
-    for (server_id, res) in deploy_bundles_parallel(&sub_bundles) {
+    for (server_id, res) in deploy_bundles_parallel(&sub_bundles, ssh_auth) {
         match res {
             Ok(()) => server_results.push((server_id.to_owned(), "OK".to_owned())),
             Err(e) => {
@@ -452,8 +568,9 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
                 .map(|server| {
                     let server = *server;
                     scope.spawn(move || {
-                        let cmd = remote_retire_caddy_cmd(&server.admin_ssh.user);
-                        let res = run_ssh(&server.admin_ssh, &cmd, None).map(|_| ());
+                        let cmd = remote_retire_caddy_cmd(&server.ssh.user);
+                        let host = server.ssh_host();
+                        let res = run_ssh(&server.ssh, &host, ssh_auth, &cmd, None).map(|_| ());
                         (server.id.as_str(), res)
                     })
                 })
@@ -475,7 +592,7 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
     }
 
     if (sub_in_scope && dns_ok && https_ok) || opts.server_filter.is_some() {
-        for (server_id, res) in deploy_bundles_parallel(&disabled_bundles) {
+        for (server_id, res) in deploy_bundles_parallel(&disabled_bundles, ssh_auth) {
             match res {
                 Ok(()) => {
                     server_results.push((server_id.to_owned(), "STOPPED (disabled)".to_owned()))
@@ -502,4 +619,79 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
         bail!("deploy completed with errors: {}", deploy_errors.join("; "));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::{fetch_url_bytes, fetch_url_bytes_checked, resolve_redirect_url};
+
+    fn spawn_redirect_server(location: &'static str) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).expect("write redirect");
+            stream.flush().expect("flush");
+        });
+        (format!("http://{addr}/start"), handle)
+    }
+
+    #[test]
+    fn resolve_redirect_url_handles_relative_and_rejects_non_http_schemes() {
+        assert_eq!(
+            resolve_redirect_url("https://a.example/dir/file.txt", "next.txt").unwrap(),
+            "https://a.example/dir/next.txt"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/dir/file.txt", "/root.txt").unwrap(),
+            "https://a.example/root.txt"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/dir/file.txt", "//b.example/x").unwrap(),
+            "https://b.example/x"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/dir/file.txt", "?token=1").unwrap(),
+            "https://a.example/dir/file.txt?token=1"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://a.example/x", "HTTPS://b.example/y").unwrap(),
+            "HTTPS://b.example/y"
+        );
+        assert!(resolve_redirect_url("https://a.example/x", "file:///etc/passwd").is_err());
+        assert!(resolve_redirect_url("https://a.example/x", "ftp://b.example/x").is_err());
+    }
+
+    #[test]
+    fn fetch_url_bytes_rejects_ssrf_and_http_downgrade_redirects() {
+        assert!(fetch_url_bytes("http://example.com/list.txt", 1024, true, "test").is_err());
+        assert!(fetch_url_bytes("https://127.0.0.1/list.txt", 1024, true, "test").is_err());
+        assert!(fetch_url_bytes("https://127.1/list.txt", 1024, true, "test").is_err());
+
+        for bad_location in [
+            "http://example.com/downgrade",
+            "https://127.0.0.1/loopback",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://2130706433/decimal-loopback",
+            "file:///etc/passwd",
+        ] {
+            let (url, handle) = spawn_redirect_server(bad_location);
+            let err = fetch_url_bytes_checked(&url, 1024, false, false, true, "test")
+                .expect_err(&format!("redirect to {bad_location} must be rejected"));
+            handle.join().expect("join redirect server");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected descriptive rejection for {bad_location}"
+            );
+        }
+    }
 }

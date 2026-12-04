@@ -1,10 +1,14 @@
+#![cfg(unix)]
+
 mod common;
 
 use std::fs;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use kinveil::deploy::remote::{
@@ -13,13 +17,15 @@ use kinveil::deploy::remote::{
 };
 use kinveil::render::ResolvedFirewallLists;
 use kinveil::render::amneziawg::render_apply_script;
+#[cfg(target_os = "linux")]
+use kinveil::render::firewall::render_nft_blocked_sets;
 use kinveil::render::firewall::{
-    render_nft_blocked_sets, render_nft_egress_fragment, render_nft_traffic_fragment,
-    static_egress_cidrs,
+    render_nft_egress_fragment, render_nft_traffic_fragment, static_egress_cidrs,
 };
 use kinveil::state::FirewallSettings;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
 fn find_nft_bin() -> Option<PathBuf> {
     for candidate in ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"] {
         let p = Path::new(candidate);
@@ -37,6 +43,7 @@ fn find_nft_bin() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn kernel_nft_in_userns() -> Option<PathBuf> {
     let nft_bin = find_nft_bin()?;
     let mut child = Command::new("unshare")
@@ -260,9 +267,9 @@ fn install_sh_nft_traffic_generator_matches_rust_renderer_across_modes() {
     assert!(!shell_ssh.contains("awg_up_acct"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn rendered_nftables_pass_kernel_nft_syntax_check_when_available() {
-    #[cfg(target_os = "linux")]
     {
         use common::multi_server_state;
         use kinveil::render::firewall::{render_nftables, render_nftables_for_host};
@@ -295,7 +302,7 @@ fn rendered_nftables_pass_kernel_nft_syntax_check_when_available() {
         let egress_path = include_dir.path().join("nft-egress.nft");
         fs::write(
             &blocked_path,
-            render_nft_blocked_sets(&state.settings.firewall, &custom_lists).unwrap(),
+            render_nft_blocked_sets(&state.settings().firewall, &custom_lists).unwrap(),
         )
         .unwrap();
         let srv1 = &state.servers[0];
@@ -517,6 +524,152 @@ fn install_sh_takeover_guard_protects_dirty_hosts_and_allows_upgrades() {
 }
 
 #[test]
+fn sync_admin_key_sh_handles_options_crlf_missing_dir_symlinks_and_rotation() {
+    let sync_sh = include_str!("../src/deploy/scripts/sync_admin_key.sh");
+    let dir = TempDir::new().expect("create tempdir");
+    let ssh_dir = dir.path().join(".ssh");
+    let key1_file = dir.path().join("key1.pub");
+    let key2_file = dir.path().join("key2.pub");
+    let prev_file = dir.path().join("prev.pub");
+    let bad_key_file = dir.path().join("bad.pub");
+
+    let existing_personal = r#"from="10.0.0.0/8",command="/bin/echo hi world" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonalKeyExample000000000000000000000000 user@laptop"#;
+    let key1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVaultAdminKeyOne000000000000000000000000001 kinveil-admin";
+    let key1_with_opts = r#"no-port-forwarding,from="198.51.100.0/24" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVaultAdminKeyOne000000000000000000000000001 old-comment"#;
+    let key2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVaultAdminKeyTwo000000000000000000000000002 kinveil-admin";
+
+    fs::write(&key1_file, format!("{key1}\n")).unwrap();
+    fs::write(&key2_file, format!("{key2}\n")).unwrap();
+    fs::write(
+        &prev_file,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIVaultAdminKeyOne000000000000000000000000001\n",
+    )
+    .unwrap();
+    fs::write(&bad_key_file, "ssh-ed25519\n").unwrap();
+
+    let run_sync_raw = |target_ssh: &Path, new_f: &Path, prev_f: &str| {
+        let script = format!(
+            "set -euo pipefail\n{sync_sh}\nsync_admin_authorized_keys {ssh:?} '' {new_p:?} {prev_f:?}\n",
+            ssh = target_ssh.to_string_lossy(),
+            new_p = new_f.to_string_lossy(),
+        );
+        Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .expect("run sync_admin_authorized_keys")
+    };
+
+    // 1. Missing .ssh directory is created with 0700 and authorized_keys gets 0600.
+    let out_new = run_sync_raw(&ssh_dir, &key1_file, "");
+    assert!(
+        out_new.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_new.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&ssh_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(ssh_dir.join("authorized_keys"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read_to_string(ssh_dir.join("authorized_keys")).unwrap(),
+        format!("{key1}\n")
+    );
+
+    // 2. Option-prefixed personal key + CRLF + no trailing newline + option-prefixed key1 deduplicated.
+    fs::write(
+        ssh_dir.join("authorized_keys"),
+        format!("{existing_personal}\r\n{key1_with_opts}"),
+    )
+    .unwrap();
+    let out_idemp = run_sync_raw(&ssh_dir, &key1_file, "");
+    assert!(
+        out_idemp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_idemp.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ssh_dir.join("authorized_keys")).unwrap(),
+        format!("{existing_personal}\n{key1_with_opts}\n")
+    );
+
+    // 3. Rotation adds key2, removes option-prefixed previous key1, preserves personal key.
+    let out_rot = run_sync_raw(&ssh_dir, &key2_file, &prev_file.to_string_lossy());
+    assert!(
+        out_rot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_rot.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ssh_dir.join("authorized_keys")).unwrap(),
+        format!("{existing_personal}\n{key2}\n")
+    );
+
+    // 4. Invalid staged key is refused fail-closed.
+    assert!(!run_sync_raw(&ssh_dir, &bad_key_file, "").status.success());
+
+    // 5. Symlinked .ssh dir or symlinked authorized_keys is refused fail-closed.
+    let sym_ssh = dir.path().join("sym-ssh");
+    std::os::unix::fs::symlink(&ssh_dir, &sym_ssh).unwrap();
+    assert!(!run_sync_raw(&sym_ssh, &key2_file, "").status.success());
+
+    let sym_auth_dir = dir.path().join("sym-auth");
+    fs::create_dir_all(&sym_auth_dir).unwrap();
+    std::os::unix::fs::symlink(
+        ssh_dir.join("authorized_keys"),
+        sym_auth_dir.join("authorized_keys"),
+    )
+    .unwrap();
+    assert!(!run_sync_raw(&sym_auth_dir, &key2_file, "").status.success());
+
+    // 6. sync_admin_user_authorized_keys rejects symlinked home dirs and missing getent users.
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let real_home = dir.path().join("home-real");
+    let sym_home = dir.path().join("home-sym");
+    fs::create_dir_all(&real_home).unwrap();
+    std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+    write_mock_exe(
+        &bin_dir,
+        "getent",
+        &format!(
+            "case \"$2\" in\n\
+               symuser) printf 'symuser:x:1000:1000::%s:/bin/sh\\n' {:?} ;;\n\
+               *) exit 2 ;;\n\
+             esac",
+            sym_home.to_string_lossy()
+        ),
+    );
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for user in ["symuser", "missinguser"] {
+        let script = format!(
+            "set -euo pipefail\n{sync_sh}\nsync_admin_user_authorized_keys {user:?} {new_p:?} ''\n",
+            new_p = key2_file.to_string_lossy(),
+        );
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", &path_env)
+            .output()
+            .expect("run sync_admin_user_authorized_keys");
+        assert!(
+            !out.status.success(),
+            "sync_admin_user_authorized_keys must fail closed for {user}"
+        );
+    }
+}
+
+#[test]
 fn update_firewall_sh_validates_masks_host_bits_and_fails_closed() {
     let dir = TempDir::new().expect("create tempdir");
     let conf_dir = dir.path().join("conf");
@@ -569,7 +722,9 @@ fn update_firewall_sh_validates_masks_host_bits_and_fails_closed() {
         &bin_dir,
         "curl",
         r#"case " $* " in *"--proto =https"*) ;; *) echo "missing --proto =https" >&2; exit 9 ;; esac
-url="${*: -1}"
+case " $* " in *"--proto-redir =https"*) ;; *) echo "missing --proto-redir =https" >&2; exit 9 ;; esac
+url=""
+for url in "$@"; do :; done
 case "$KINVEIL_MOCK_MODE:$url" in
   ok:*/v4.txt)
     printf '# IPv4 test list\r\n192.0.2.99/24 ; host bits must mask\r\n198.51.100.7\r\n'
@@ -580,7 +735,19 @@ case "$KINVEIL_MOCK_MODE:$url" in
   html:*/v4.txt)
     printf '<html><body>404 Not Found</body></html>\n'
     ;;
-  html:*/v6.txt|empty:*)
+  zero_v4:*/v4.txt)
+    printf '0.0.0.0/0\n'
+    ;;
+  trailing_slash:*/v4.txt)
+    printf '192.0.2.1/\n'
+    ;;
+  zero_v6:*/v6.txt)
+    printf '::/0\n'
+    ;;
+  zero_v6:*/v4.txt)
+    printf '192.0.2.0/24\n'
+    ;;
+  html:*/v6.txt|zero_v4:*/v6.txt|trailing_slash:*/v6.txt|empty:*)
     printf '# empty list\n'
     ;;
   fail:*)
@@ -599,7 +766,10 @@ esac"#,
         std::env::var("PATH").unwrap_or_default()
     );
 
+    #[cfg(target_os = "linux")]
     let kernel_nft = kernel_nft_in_userns();
+    #[cfg(not(target_os = "linux"))]
+    let kernel_nft: Option<std::path::PathBuf> = None;
     let nft_wrapper = if let Some(ref nft_bin) = kernel_nft {
         write_mock_exe(
             &bin_dir,
@@ -682,8 +852,15 @@ EOF
     assert!(rendered.contains("2001:db8:1:0:0:0:0:0/48"), "{rendered}");
     assert!(rendered.contains("0:0:0:0:0:ffff:0:0/96"), "{rendered}");
 
-    // Fail-closed checks: HTML garbage, empty dynamic output, and curl failure must leave out_nft intact.
-    for bad_mode in ["html", "empty", "fail"] {
+    // Fail-closed checks: HTML garbage, /0 catch-all CIDRs, trailing-slash CIDR, empty dynamic output, and curl failure must leave out_nft intact.
+    for bad_mode in [
+        "html",
+        "zero_v4",
+        "zero_v6",
+        "trailing_slash",
+        "empty",
+        "fail",
+    ] {
         let bad = Command::new("bash")
             .arg(&script_path)
             .env("PATH", &path_env)
@@ -718,6 +895,7 @@ fn assert_shell_syntax(shell: &str, script: &str) {
     assert!(status.success(), "{shell} -n failed syntax check");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn snapshot_traffic_sh_accumulates_xray_nft_nic_handles_reboot_and_prunes() {
     use std::os::unix::net::UnixListener;
@@ -950,6 +1128,10 @@ fn rendered_shell_scripts_pass_syntax_checks() {
         &String::from_utf8_lossy(&disabled_bundle["install.sh"].1),
     );
     assert_shell_syntax("bash", &apply_sh);
+    assert_shell_syntax(
+        "bash",
+        include_str!("../src/deploy/scripts/sync_admin_key.sh"),
+    );
     assert_shell_syntax(
         "bash",
         include_str!("../src/deploy/scripts/update_firewall.sh"),

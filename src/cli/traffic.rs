@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use time::{Date, OffsetDateTime};
 
+use crate::deploy::ssh::SshAuth;
 use crate::deploy::traffic::{
     ProtoBytes, ServerTrafficStatus, format_utc_date, parse_utc_date, query_remote_traffic,
 };
@@ -15,7 +16,7 @@ use crate::validate::validate_state;
 use super::load_locked_state;
 use super::secrets::SecretReader;
 
-pub(crate) fn format_bytes(bytes: u128) -> String {
+fn format_bytes(bytes: u128) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -37,7 +38,7 @@ struct UserTrafficRow {
     by_protocol: BTreeMap<VpnProtocol, ProtoBytes>,
 }
 
-pub(crate) fn resolve_date_range(from: Option<&str>, to: Option<&str>) -> Result<(Date, Date)> {
+fn resolve_date_range(from: Option<&str>, to: Option<&str>) -> Result<(Date, Date)> {
     let today = OffsetDateTime::now_utc().date();
     let to_date = match to {
         Some(raw) => parse_utc_date(raw, "--to")?,
@@ -81,7 +82,7 @@ pub(crate) fn cmd_traffic(
         if !srv.enabled {
             bail!("server '{id}' is disabled");
         }
-        let eff = srv.effective_config(&state.settings, state.is_subscription_server(&srv.id));
+        let eff = state.effective_server_config(srv);
         if !eff.has_traffic {
             bail!(
                 "traffic accounting is not enabled on server '{id}'; run `kinveil server update {id} --traffic` and `kinveil deploy`"
@@ -92,11 +93,7 @@ pub(crate) fn cmd_traffic(
         let selected: Vec<&Server> = state
             .servers
             .iter()
-            .filter(|s| {
-                s.enabled
-                    && s.effective_config(&state.settings, state.is_subscription_server(&s.id))
-                        .has_traffic
-            })
+            .filter(|s| s.enabled && state.effective_server_config(s).has_traffic)
             .collect();
         if selected.is_empty() {
             bail!(
@@ -112,7 +109,12 @@ pub(crate) fn cmd_traffic(
         .map(|(name, u)| (u.uid, (name.as_str(), u.enabled)))
         .collect();
 
-    let reports = query_remote_traffic(&targets, from_date, to_date);
+    let reports = query_remote_traffic(
+        &targets,
+        SshAuth::Vault(&state.admin_key),
+        from_date,
+        to_date,
+    );
     let from_s = format_utc_date(from_date);
     let to_s = format_utc_date(to_date);
     let mut any_failed = false;
@@ -254,4 +256,32 @@ pub(crate) fn cmd_traffic(
         bail!("traffic query failed on one or more servers");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bytes_scales_units_cleanly() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.00 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
+        assert_eq!(format_bytes(2 * 1024u128.pow(4)), "2.00 TiB");
+    }
+
+    #[test]
+    fn resolve_date_range_defaults_from_to_first_of_to_month_and_rejects_inverted() {
+        let (from, to) = resolve_date_range(None, Some("2026-04-17")).unwrap();
+        assert_eq!(format_utc_date(from), "2026-04-01");
+        assert_eq!(format_utc_date(to), "2026-04-17");
+
+        let (from2, to2) = resolve_date_range(Some("2026-03-15"), Some("2026-04-02")).unwrap();
+        assert_eq!(format_utc_date(from2), "2026-03-15");
+        assert_eq!(format_utc_date(to2), "2026-04-02");
+
+        assert!(resolve_date_range(Some("2026-05-01"), Some("2026-04-01")).is_err());
+    }
 }

@@ -22,6 +22,11 @@ rm -f /etc/systemd/system/kinveil-firewall-update.timer /etc/systemd/system/kinv
 rm -rf /usr/local/lib/kinveil/firewall /usr/local/lib/kinveil/traffic
 rmdir /var/lib/kinveil >/dev/null 2>&1 || true
 systemctl daemon-reload >/dev/null 2>&1 || true
+if [ -f "$STAGE/meta/sync-admin-key.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$STAGE/meta/sync-admin-key.sh"
+    sync_admin_user_authorized_keys "${ADMIN_SSH_USER:-}" "$STAGE/meta/admin-authorized-key.pub" "$STAGE/meta/admin-previous-key.pub"
+fi
 install -m 0644 "$STAGE/files/etc/sysctl.d/90-kinveil.conf" /etc/sysctl.d/90-kinveil.conf
 sysctl -p /etc/sysctl.d/90-kinveil.conf >/dev/null 2>&1 || true
 nft -c -f "$STAGE/files/etc/nftables.conf"

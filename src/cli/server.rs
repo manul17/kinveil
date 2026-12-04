@@ -2,11 +2,11 @@
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
-use ssh_key::{HashAlg, PublicKey};
+use ssh_key::{Algorithm, HashAlg, PublicKey};
 use time::format_description::well_known::Rfc3339;
 
 use super::args::{ServerCommand, ServerUpdateArgs};
@@ -16,18 +16,19 @@ use super::{
     parse_non_zero_port, parse_opt_non_zero_port, parse_optional_note, print_servers_section,
 };
 use crate::crypto::{
-    generate_awg_obfuscation, generate_hysteria_self_signed_cert, generate_salamander_password,
-    generate_x25519_awg_keypair, generate_x25519_reality_keypair, generate_xhttp_path,
-    parse_hysteria_cert_info, random_hex,
+    generate_awg_obfuscation_for, generate_hysteria_self_signed_cert, generate_salamander_password,
+    generate_x25519_awg_private_key, generate_x25519_reality_private_key, generate_xhttp_path,
+    openssh_public_key_fingerprint, parse_hysteria_cert_info, random_hex,
 };
 use crate::deploy::remote::remote_wipe_cmd;
-use crate::deploy::ssh::{lookup_known_hosts_key, run_ssh};
+use crate::deploy::ssh::{SshAuth, lookup_known_hosts_key, run_ssh, run_ssh_interactive};
+use crate::platform;
 use crate::state::{
-    AdminSsh, Server, ServerRole, ServerSshForwarding, ServerVpn, VpnProtocol, now_utc_seconds,
+    Server, ServerRole, ServerSsh, ServerSshForwarding, ServerVpn, VpnProtocol, now_utc_seconds,
 };
 use crate::store::commit_state_mutation;
 use crate::validate::{
-    validate_hostname, validate_server_id, validate_ssh_host, validate_ssh_identity_file,
+    validate_existing_ssh_identity_file, validate_hostname, validate_server_id, validate_ssh_host,
     validate_ssh_user, validate_target_host_port,
 };
 
@@ -66,17 +67,6 @@ fn normalize_xhttp_host(raw: String) -> Result<String> {
     Ok(clean)
 }
 
-fn parse_optional_ssh_key(raw: Option<String>, field: &str) -> Result<Option<String>> {
-    match raw {
-        Some(path) => {
-            let trimmed = path.trim();
-            validate_ssh_identity_file(trimmed, field)?;
-            Ok(Some(trimmed.to_owned()))
-        }
-        None => Ok(None),
-    }
-}
-
 fn slugify_server_id(label: &str) -> Result<String> {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -102,9 +92,18 @@ fn slugify_server_id(label: &str) -> Result<String> {
     Ok(out)
 }
 
+fn host_key_verify_path(alg: Algorithm) -> &'static str {
+    match alg {
+        Algorithm::Ed25519 => "/etc/ssh/ssh_host_ed25519_key.pub",
+        Algorithm::Ecdsa { .. } => "/etc/ssh/ssh_host_ecdsa_key.pub",
+        Algorithm::Rsa { .. } => "/etc/ssh/ssh_host_rsa_key.pub",
+        _ => "/etc/ssh/ssh_host_*_key.pub",
+    }
+}
+
 fn keyscan_and_confirm(host: &str, port: u16) -> Result<String> {
     let port_str = port.to_string();
-    let out = Command::new("ssh-keyscan")
+    let out = platform::sanitized_command("ssh-keyscan")
         .args([
             "-t",
             "ed25519,ecdsa,rsa",
@@ -115,6 +114,7 @@ fn keyscan_and_confirm(host: &str, port: u16) -> Result<String> {
             "--",
             host,
         ])
+        .stdin(Stdio::null())
         .output()
         .context("failed to run ssh-keyscan")?;
     if !out.status.success() {
@@ -155,10 +155,11 @@ fn keyscan_and_confirm(host: &str, port: u16) -> Result<String> {
         );
     };
     let fp = parsed.fingerprint(HashAlg::Sha256);
+    let verify_path = host_key_verify_path(parsed.algorithm());
     eprintln!("Scanned SSH host key for {host}:{port}:");
     eprintln!("  Type:        {}", parsed.algorithm());
     eprintln!("  Fingerprint: {fp}");
-    eprintln!("  Verify on the VPS with: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub");
+    eprintln!("  Verify on the VPS with: ssh-keygen -lf {verify_path}");
     if !prompt_yes_no("Trust and pin this SSH host key?")? {
         bail!("SSH host key confirmation declined (or non-interactive TTY; pass --ssh-host-key)");
     }
@@ -172,8 +173,7 @@ fn resolve_server_host_key(explicit: Option<String>, host: &str, port: u16) -> R
             .map_err(|_| anyhow!("invalid --ssh-host-key OpenSSH public key"))?;
         return Ok(trimmed.to_owned());
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let kh_path = PathBuf::from(home).join(".ssh").join("known_hosts");
+    for kh_path in platform::user_known_hosts_paths() {
         if let Some(found) = lookup_known_hosts_key(&kh_path, host, port)? {
             let fp = PublicKey::from_openssh(&found)
                 .map(|pk| pk.fingerprint(HashAlg::Sha256).to_string())
@@ -185,21 +185,45 @@ fn resolve_server_host_key(explicit: Option<String>, host: &str, port: u16) -> R
     keyscan_and_confirm(host, port)
 }
 
-fn format_ssh_fingerprint(openssh_pub: &str) -> String {
-    match PublicKey::from_openssh(openssh_pub.trim()) {
-        Ok(pk) => format!("{} {}", pk.algorithm(), pk.fingerprint(HashAlg::Sha256)),
-        Err(_) => "<invalid>".to_owned(),
-    }
+fn set_servers_enabled(
+    state_path: &Path,
+    ids: Vec<String>,
+    enabled: bool,
+    secrets: &mut SecretReader,
+) -> Result<()> {
+    let ids = dedup_strings(ids);
+    let verb = if enabled { "Enabled" } else { "Disabled" };
+    mutate_state_and_report(state_path, secrets, move |state| {
+        for id in &ids {
+            let _ = state.server(id)?;
+        }
+        for id in &ids {
+            state.server_mut(id)?.enabled = enabled;
+        }
+        let action = if ids.len() == 1 {
+            format!("{verb} server '{}'", ids[0])
+        } else {
+            format!("{verb} {} servers ({})", ids.len(), ids.join(", "))
+        };
+        Ok(MutationMessage::with_note(
+            action,
+            " Run `kinveil deploy` to apply changes.",
+        ))
+    })
 }
 
 fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()> {
-    let is_sub = state.is_subscription_server(&srv.id);
-    let eff = srv.effective_config(&state.settings, is_sub);
+    let eff = state.effective_server_config(srv);
     let created = srv
         .created_at
         .format(&Rfc3339)
         .unwrap_or_else(|_| srv.created_at.to_string());
-    let roles = srv.roles_list(is_sub);
+    let roles = srv.roles_list(eff.is_subscription);
+    let ssh_host_src = if srv.ssh.host.is_some() {
+        "override"
+    } else {
+        "ipv4"
+    };
 
     println!("Server: {} ({})", srv.id, srv.label);
     println!(
@@ -217,26 +241,18 @@ fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()>
             .map_or_else(|| "-".to_owned(), |v6| v6.to_string())
     );
     println!("  Roles:       [{}]", roles.join(","));
-    let key_suffix = srv
-        .admin_ssh
-        .identity_file
-        .as_deref()
-        .map(|k| format!(" key={k}"))
-        .unwrap_or_default();
     println!(
-        "  Admin SSH:   {}@{}:{}{key_suffix}",
-        srv.admin_ssh.user, srv.admin_ssh.host, srv.admin_ssh.port
+        "  Admin SSH:   {}@{}:{} ({ssh_host_src})",
+        srv.ssh.user,
+        srv.ssh_host(),
+        srv.ssh.port
     );
     println!(
         "  SSH host fp: {}",
-        format_ssh_fingerprint(&srv.admin_ssh.host_public_key)
+        openssh_public_key_fingerprint(&srv.ssh.host_public_key)
     );
 
     if let Some(vpn) = &srv.vpn {
-        println!(
-            "  VPN role:    {}",
-            if vpn.enabled { "enabled" } else { "disabled" }
-        );
         let active_protos: Vec<&str> = [
             eff.has_vless_stream.then_some("vless-stream"),
             eff.has_vless_packet.then_some("vless-packet"),
@@ -309,7 +325,7 @@ fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()>
             .awg_obfuscation
             .as_ref()
             .unwrap_or(&vpn.amneziawg.obfuscation);
-        let awg_cidr = state.settings.awg_server_interface_cidr()?;
+        let awg_cidr = state.settings().awg_server_interface_cidr()?;
         let extra_i: String = [
             ("i2", &obf.i2),
             ("i3", &obf.i3),
@@ -319,8 +335,13 @@ fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()>
         .into_iter()
         .filter_map(|(k, v)| v.as_ref().map(|s| format!(" {k}={s:?}")))
         .collect();
+        let obf_src = if state.settings().amneziawg.obfuscation.has_overrides() {
+            " (config overrides active)"
+        } else {
+            ""
+        };
         println!(
-            "  AmneziaWG:   {} (cidr={awg_cidr}, pbk={}, jc={}, jmin={}, jmax={}, s1..s4={},{},{},{}, i1={:?}{extra_i})",
+            "  AmneziaWG:   {} (cidr={awg_cidr}, pbk={}, jc={}, jmin={}, jmax={}, s1..s4={},{},{},{}, h1..h4={},{},{},{}, cpa={}, i1={:?}{extra_i}){obf_src}",
             if eff.has_amneziawg {
                 "active"
             } else {
@@ -334,6 +355,11 @@ fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()>
             obf.s2,
             obf.s3,
             obf.s4,
+            obf.h1,
+            obf.h2,
+            obf.h3,
+            obf.h4,
+            obf.content_padding_addition,
             obf.i1,
         );
 
@@ -345,12 +371,12 @@ fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()>
             } else {
                 "inactive"
             },
-            format_ssh_fingerprint(&ssh_host_pub)
+            openssh_public_key_fingerprint(&ssh_host_pub)
         );
         if eff.has_traffic {
             println!(
                 "  Traffic:     enabled (retention={}d)",
-                state.settings.traffic.retention_days,
+                state.settings().traffic.retention_days,
             );
         } else {
             println!("  Traffic:     disabled");
@@ -377,12 +403,13 @@ pub(super) fn cmd_server(
         }
         ServerCommand::Add(boxed_args) => {
             let args = *boxed_args;
+            let label = args.label.trim().to_owned();
             let (server_id, id_derived) = match args.id {
                 Some(id) => {
                     validate_server_id(&id)?;
                     (id, false)
                 }
-                None => (slugify_server_id(&args.label)?, true),
+                None => (slugify_server_id(&label)?, true),
             };
             let ip: Ipv4Addr = args
                 .ipv4
@@ -396,7 +423,11 @@ pub(super) fn cmd_server(
                         .map_err(|_| anyhow!("invalid IPv6 address '{v6}'"))
                 })
                 .transpose()?;
-            let roles = dedup_nonempty(args.roles, "server roles")?;
+            let explicit_roles = args.roles.is_some();
+            let roles = match args.roles {
+                Some(r) => dedup_nonempty(r, "--roles")?,
+                None => vec![ServerRole::Vpn],
+            };
             let wants_vpn = roles.contains(&ServerRole::Vpn);
             let vless_port = parse_opt_non_zero_port(args.vless_port, "--vless-port")?;
             let hysteria2_port = parse_opt_non_zero_port(args.hysteria2_port, "--hysteria2-port")?;
@@ -430,18 +461,18 @@ pub(super) fn cmd_server(
                 Some(dedup_nonempty(args.protocols, "--protocols")?)
             };
             let ssh_port = parse_non_zero_port(args.ssh_port, "--ssh-port")?;
-            let ssh_host = args.ssh_host.unwrap_or_else(|| ip.to_string());
-            validate_ssh_host(&ssh_host, "--ssh-host")?;
+            if let Some(ref host) = args.ssh_host {
+                validate_ssh_host(host, "--ssh-host")?;
+            }
+            let effective_ssh_host = args.ssh_host.clone().unwrap_or_else(|| ip.to_string());
             validate_ssh_user(&args.ssh_user, "--ssh-user")?;
-            let ssh_key = parse_optional_ssh_key(args.ssh_key, "--ssh-key")?;
             let note = parse_optional_note(args.note, "--note")?;
 
             let (_lock, pass, mut state) = load_locked_state(state_path, secrets)?;
             if state.servers.iter().any(|s| s.id == server_id) {
                 if id_derived {
                     bail!(
-                        "server id '{server_id}' (derived from --label '{}') already exists; pass --id explicitly",
-                        args.label
+                        "server id '{server_id}' (derived from --label '{label}') already exists; pass --id explicitly"
                     );
                 }
                 bail!("server id '{server_id}' already exists");
@@ -454,14 +485,12 @@ pub(super) fn cmd_server(
                 );
             }
             if wants_vpn {
+                let vless_cfg = &state.settings().vless;
                 let vless_wanted = protocols
                     .as_ref()
-                    .map_or(state.settings.vless.enabled, |p| {
-                        p.contains(&VpnProtocol::Vless)
-                    });
-                let vless_active =
-                    vless_wanted && (state.settings.vless.stream || state.settings.vless.packet);
-                if vless_active && sni.is_none() && state.settings.vless.sni.is_none() {
+                    .map_or(vless_cfg.enabled, |p| p.contains(&VpnProtocol::Vless));
+                let vless_active = vless_wanted && (vless_cfg.stream || vless_cfg.packet);
+                if vless_active && sni.is_none() && vless_cfg.sni.is_none() {
                     bail!(
                         "--vless-sni <camouflage-domain> is required when VLESS is enabled on a server (or set [vless].sni in `kinveil config`, or exclude `vless` via `--protocols`)"
                     );
@@ -469,10 +498,17 @@ pub(super) fn cmd_server(
             }
 
             let host_public_key =
-                resolve_server_host_key(args.ssh_host_key, &ssh_host, ssh_port.get())?;
+                resolve_server_host_key(args.ssh_host_key, &effective_ssh_host, ssh_port.get())?;
 
             let vpn = if wants_vpn {
-                let mut generated = ServerVpn::generate(&server_id, ip, sni, target, xhttp_host)?;
+                let mut generated = ServerVpn::generate(
+                    &server_id,
+                    ip,
+                    sni,
+                    target,
+                    xhttp_host,
+                    &state.settings().amneziawg.obfuscation,
+                )?;
                 generated.traffic = args.traffic;
                 generated.vless.port = vless_port;
                 generated.hysteria2.port = hysteria2_port;
@@ -486,31 +522,32 @@ pub(super) fn cmd_server(
                 None
             };
 
-            let auto_assigned_sub =
-                state.servers.is_empty() && state.subscription.server_id.is_none();
+            let auto_assigned_sub = !explicit_roles
+                && !args.disabled
+                && state.servers.is_empty()
+                && state.subscription.server_id.is_none();
             if roles.contains(&ServerRole::Subscription) || auto_assigned_sub {
                 state.subscription.server_id = Some(server_id.clone());
             }
             let old_revision = state.revision;
             state.servers.push(Server {
                 id: server_id.clone(),
-                label: args.label,
+                label,
                 enabled: !args.disabled,
                 created_at: now_utc_seconds(),
                 note,
                 public_ipv4: ip,
                 public_ipv6: ipv6,
-                admin_ssh: AdminSsh {
-                    host: ssh_host,
+                ssh: ServerSsh {
+                    host: args.ssh_host,
                     port: ssh_port,
                     user: args.ssh_user,
-                    identity_file: ssh_key,
                     host_public_key,
                 },
                 vpn,
             });
             let new_rev = commit_state_mutation(state_path, &mut state, &pass, old_revision)?;
-            if auto_assigned_sub && !roles.contains(&ServerRole::Subscription) {
+            if auto_assigned_sub {
                 println!(
                     "Added server '{server_id}' (revision={new_rev}, auto-assigned subscription role)."
                 );
@@ -546,16 +583,15 @@ pub(super) fn cmd_server(
                 && args.note.is_none()
                 && !args.clear_note
                 && args.ssh_host.is_none()
+                && !args.clear_ssh_host
                 && args.ssh_port.is_none()
                 && args.ssh_user.is_none()
-                && args.ssh_key.is_none()
-                && !args.clear_ssh_key
                 && args.ssh_host_key.is_none()
                 && !args.traffic
                 && !args.no_traffic
             {
                 bail!(
-                    "specify at least one update flag (--rename, --roles, --protocols/--clear-protocols, --vless-sni/--clear-vless-sni, --vless-target/--clear-vless-target, --vless-xhttp-host/--clear-vless-xhttp-host, --*-port/--clear-*-port, --clear-ports, --traffic/--no-traffic, --label, --ipv4, --ipv6/--clear-ipv6, --note/--clear-note, or --ssh-*)"
+                    "specify at least one update flag (--rename, --roles, --protocols/--clear-protocols, --vless-sni/--clear-vless-sni, --vless-target/--clear-vless-target, --vless-xhttp-host/--clear-vless-xhttp-host, --*-port/--clear-*-port, --clear-ports, --traffic/--no-traffic, --label, --ipv4, --ipv6/--clear-ipv6, --note/--clear-note, or --ssh-*/--clear-ssh-host)"
                 );
             }
 
@@ -610,7 +646,6 @@ pub(super) fn cmd_server(
                 })
                 .transpose()?;
             let clean_note = parse_optional_note(args.note, "--note")?;
-            let clean_ssh_key = parse_optional_ssh_key(args.ssh_key, "--ssh-key")?;
             let ssh_port = parse_opt_non_zero_port(args.ssh_port, "--ssh-port")?;
             if let Some(ref host) = args.ssh_host {
                 validate_ssh_host(host, "--ssh-host")?;
@@ -626,45 +661,73 @@ pub(super) fn cmd_server(
             {
                 bail!("server id '{new_id}' already exists");
             }
+
             let (
-                target_ssh_host,
+                next_ssh_host_opt,
+                target_effective_host,
                 target_ssh_port,
                 host_or_port_changed,
                 existing_host_key,
                 ipv4_changed,
+                dropping_vpn,
             ) = {
                 let srv = state.server(&args.id)?;
-                let ipv4_changed = ipv4.is_some_and(|ip| ip != srv.public_ipv4);
-                let target_ssh_host = if let Some(ref explicit_host) = args.ssh_host {
-                    explicit_host.clone()
-                } else if let Some(new_ip4) = ipv4
-                    && srv.admin_ssh.host == srv.public_ipv4.to_string()
-                {
-                    new_ip4.to_string()
+                let next_ipv4 = ipv4.unwrap_or(srv.public_ipv4);
+                let ipv4_changed = next_ipv4 != srv.public_ipv4;
+                let prev_effective_host = srv.ssh_host();
+                let next_ssh_host_opt = if args.clear_ssh_host {
+                    None
+                } else if let Some(ref explicit_host) = args.ssh_host {
+                    Some(explicit_host.clone())
                 } else {
-                    srv.admin_ssh.host.clone()
+                    srv.ssh.host.clone()
                 };
-                let target_ssh_port = ssh_port.unwrap_or(srv.admin_ssh.port);
+                let target_effective_host = next_ssh_host_opt
+                    .clone()
+                    .unwrap_or_else(|| next_ipv4.to_string());
+                let target_ssh_port = ssh_port.unwrap_or(srv.ssh.port);
                 let host_or_port_changed =
-                    target_ssh_host != srv.admin_ssh.host || target_ssh_port != srv.admin_ssh.port;
+                    target_effective_host != prev_effective_host || target_ssh_port != srv.ssh.port;
+                let dropping_vpn = srv.vpn.is_some()
+                    && parsed_roles
+                        .as_ref()
+                        .is_some_and(|r| !r.contains(&ServerRole::Vpn));
                 (
-                    target_ssh_host,
+                    next_ssh_host_opt,
+                    target_effective_host,
                     target_ssh_port,
                     host_or_port_changed,
-                    srv.admin_ssh.host_public_key.clone(),
+                    srv.ssh.host_public_key.clone(),
                     ipv4_changed,
+                    dropping_vpn,
                 )
             };
+
+            if dropping_vpn {
+                confirm_destructive(
+                    &format!(
+                        "Remove the 'vpn' role from server '{}' and discard its VPN keys/certificates?",
+                        args.id
+                    ),
+                    args.yes,
+                )?;
+            }
+
             let new_host_key = if args.ssh_host_key.is_some() || host_or_port_changed {
-                resolve_server_host_key(args.ssh_host_key, &target_ssh_host, target_ssh_port.get())?
+                resolve_server_host_key(
+                    args.ssh_host_key,
+                    &target_effective_host,
+                    target_ssh_port.get(),
+                )?
             } else {
                 existing_host_key
             };
 
             let old_revision = state.revision;
-            let default_cfg_vless_sni = state.settings.vless.sni.clone();
-            let cfg_vless_enabled = state.settings.vless.enabled;
-            let cfg_vless_modes = state.settings.vless.stream || state.settings.vless.packet;
+            let default_cfg_vless_sni = state.settings().vless.sni.clone();
+            let cfg_vless_enabled = state.settings().vless.enabled;
+            let cfg_vless_modes = state.settings().vless.stream || state.settings().vless.packet;
+            let cfg_awg_obf = state.settings().amneziawg.obfuscation.clone();
             let was_sub = state.is_subscription_server(&args.id);
             let final_id = rename_id.clone().unwrap_or_else(|| args.id.clone());
             {
@@ -677,7 +740,7 @@ pub(super) fn cmd_server(
                     srv.id = final_id.clone();
                 }
                 if let Some(label) = args.label {
-                    srv.label = label;
+                    srv.label = label.trim().to_owned();
                 }
                 if let Some(new_ip4) = ipv4 {
                     srv.public_ipv4 = new_ip4;
@@ -697,17 +760,12 @@ pub(super) fn cmd_server(
                 } else if let Some(new_note) = clean_note {
                     srv.note = Some(new_note);
                 }
-                srv.admin_ssh.host = target_ssh_host;
-                srv.admin_ssh.port = target_ssh_port;
+                srv.ssh.host = next_ssh_host_opt;
+                srv.ssh.port = target_ssh_port;
                 if let Some(user) = args.ssh_user {
-                    srv.admin_ssh.user = user;
+                    srv.ssh.user = user;
                 }
-                if args.clear_ssh_key {
-                    srv.admin_ssh.identity_file = None;
-                } else if let Some(key_path) = clean_ssh_key {
-                    srv.admin_ssh.identity_file = Some(key_path);
-                }
-                srv.admin_ssh.host_public_key = new_host_key;
+                srv.ssh.host_public_key = new_host_key;
 
                 let has_vpn_edits = clean_sni.is_some()
                     || args.clear_vless_sni
@@ -732,37 +790,35 @@ pub(super) fn cmd_server(
                 if let Some(ref new_roles) = parsed_roles {
                     let wants_vpn = new_roles.contains(&ServerRole::Vpn);
                     if wants_vpn {
-                        match &mut srv.vpn {
-                            Some(v) => v.enabled = true,
-                            None => {
-                                let vless_wanted = parsed_protocols
-                                    .as_ref()
-                                    .map_or(cfg_vless_enabled, |p| p.contains(&VpnProtocol::Vless));
-                                let vless_active = vless_wanted && cfg_vless_modes;
-                                if vless_active
-                                    && clean_sni.is_none()
-                                    && default_cfg_vless_sni.is_none()
-                                {
-                                    bail!(
-                                        "--vless-sni <camouflage-domain> is required when adding VLESS to '{final_id}' (or set [vless].sni in `kinveil config`, or exclude `vless` via `--protocols`)"
-                                    );
-                                }
-                                let mut generated = ServerVpn::generate(
-                                    &final_id,
-                                    srv.public_ipv4,
-                                    clean_sni.take(),
-                                    clean_target.take(),
-                                    clean_xhttp_host.take(),
-                                )?;
-                                if let Some(ref protos) = parsed_protocols {
-                                    apply_vpn_protocols(&mut generated, protos);
-                                }
-                                if let Some(tr) = traffic_edit {
-                                    generated.traffic = tr;
-                                }
-                                srv.vpn = Some(generated);
-                                vpn_just_generated = true;
+                        if srv.vpn.is_none() {
+                            let vless_wanted = parsed_protocols
+                                .as_ref()
+                                .map_or(cfg_vless_enabled, |p| p.contains(&VpnProtocol::Vless));
+                            let vless_active = vless_wanted && cfg_vless_modes;
+                            if vless_active
+                                && clean_sni.is_none()
+                                && default_cfg_vless_sni.is_none()
+                            {
+                                bail!(
+                                    "--vless-sni <camouflage-domain> is required when adding VLESS to '{final_id}' (or set [vless].sni in `kinveil config`, or exclude `vless` via `--protocols`)"
+                                );
                             }
+                            let mut generated = ServerVpn::generate(
+                                &final_id,
+                                srv.public_ipv4,
+                                clean_sni.take(),
+                                clean_target.take(),
+                                clean_xhttp_host.take(),
+                                &cfg_awg_obf,
+                            )?;
+                            if let Some(ref protos) = parsed_protocols {
+                                apply_vpn_protocols(&mut generated, protos);
+                            }
+                            if let Some(tr) = traffic_edit {
+                                generated.traffic = tr;
+                            }
+                            srv.vpn = Some(generated);
+                            vpn_just_generated = true;
                         }
                     } else {
                         if has_vpn_edits || has_port_edits {
@@ -770,54 +826,36 @@ pub(super) fn cmd_server(
                                 "--vless-sni, --clear-vless-sni, --vless-target, --clear-vless-target, --vless-xhttp-host, --clear-vless-xhttp-host, --*-port, --clear-*-port, --clear-ports, --traffic/--no-traffic, and --protocols/--clear-protocols require the 'vpn' role"
                             );
                         }
-                        if let Some(v) = &mut srv.vpn {
-                            v.enabled = false;
-                        }
+                        srv.vpn = None;
                     }
                 }
 
                 if !vpn_just_generated && has_vpn_edits {
-                    let vpn = srv.vpn.as_mut().filter(|v| v.enabled).ok_or_else(|| {
+                    let vpn = srv.vpn.as_mut().ok_or_else(|| {
                         anyhow!(
                             "server '{final_id}' does not have the 'vpn' role; enable it with `kinveil server update {final_id} --roles vpn,...`"
                         )
                     })?;
-                    if args.clear_vless_sni {
-                        let sni_changed = vpn.vless.sni.is_some();
+                    let sni_changed = if args.clear_vless_sni {
+                        let changed = vpn.vless.sni.is_some();
                         vpn.vless.sni = None;
-                        if let Some(explicit_target) = clean_target.take() {
-                            vpn.vless.target = Some(explicit_target);
-                        } else if sni_changed || args.clear_vless_target {
-                            vpn.vless.target = None;
-                        }
-                        if let Some(explicit_host) = clean_xhttp_host.take() {
-                            vpn.vless.xhttp_host = Some(explicit_host);
-                        } else if sni_changed || args.clear_vless_xhttp_host {
-                            vpn.vless.xhttp_host = None;
-                        }
+                        changed
                     } else if let Some(new_sni) = clean_sni {
-                        let sni_changed = vpn.vless.sni.as_deref() != Some(new_sni.as_str());
+                        let changed = vpn.vless.sni.as_deref() != Some(new_sni.as_str());
                         vpn.vless.sni = Some(new_sni);
-                        if let Some(explicit_target) = clean_target.take() {
-                            vpn.vless.target = Some(explicit_target);
-                        } else if sni_changed || args.clear_vless_target {
-                            vpn.vless.target = None;
-                        }
-                        if let Some(explicit_host) = clean_xhttp_host.take() {
-                            vpn.vless.xhttp_host = Some(explicit_host);
-                        } else if sni_changed || args.clear_vless_xhttp_host {
-                            vpn.vless.xhttp_host = None;
-                        }
-                    }
-                    if args.clear_vless_target {
-                        vpn.vless.target = None;
-                    } else if let Some(explicit_target) = clean_target {
+                        changed
+                    } else {
+                        false
+                    };
+                    if let Some(explicit_target) = clean_target.take() {
                         vpn.vless.target = Some(explicit_target);
+                    } else if sni_changed || args.clear_vless_target {
+                        vpn.vless.target = None;
                     }
-                    if args.clear_vless_xhttp_host {
-                        vpn.vless.xhttp_host = None;
-                    } else if let Some(explicit_host) = clean_xhttp_host {
+                    if let Some(explicit_host) = clean_xhttp_host.take() {
                         vpn.vless.xhttp_host = Some(explicit_host);
+                    } else if sni_changed || args.clear_vless_xhttp_host {
+                        vpn.vless.xhttp_host = None;
                     }
                     if args.clear_protocols {
                         vpn.protocols = None;
@@ -830,7 +868,7 @@ pub(super) fn cmd_server(
                 }
 
                 if has_port_edits {
-                    let vpn = srv.vpn.as_mut().filter(|v| v.enabled).ok_or_else(|| {
+                    let vpn = srv.vpn.as_mut().ok_or_else(|| {
                         anyhow!(
                             "server '{final_id}' does not have the 'vpn' role; enable it with `kinveil server update {final_id} --roles vpn,...`"
                         )
@@ -900,11 +938,12 @@ pub(super) fn cmd_server(
                 );
             }
             mutate_state_and_report(state_path, secrets, move |state| {
-                let path_overridden = state.settings.vless.xhttp.path.is_some();
-                let obf_overridden = state.settings.amneziawg.obfuscation.has_overrides();
+                let path_overridden = state.settings().vless.xhttp.path.is_some();
+                let awg_obf_overrides = state.settings().amneziawg.obfuscation.clone();
+                let obf_overridden = awg_obf_overrides.has_overrides();
                 let srv = state.server_mut(&id)?;
                 let ipv4 = srv.public_ipv4;
-                let vpn = srv.vpn.as_mut().filter(|v| v.enabled).ok_or_else(|| {
+                let vpn = srv.vpn.as_mut().ok_or_else(|| {
                     anyhow!(
                         "server '{id}' does not have the 'vpn' role; enable it with `kinveil server update {id} --roles vpn,...`"
                     )
@@ -912,8 +951,7 @@ pub(super) fn cmd_server(
 
                 let mut rotated = Vec::new();
                 if vless || all {
-                    let (priv_key, _) = generate_x25519_reality_keypair();
-                    vpn.vless.private_key = priv_key;
+                    vpn.vless.private_key = generate_x25519_reality_private_key();
                     vpn.vless.short_id = random_hex(4);
                     vpn.vless.xhttp_path = generate_xhttp_path();
                     rotated.push("vless");
@@ -926,9 +964,8 @@ pub(super) fn cmd_server(
                     rotated.push("hysteria2");
                 }
                 if amneziawg || all {
-                    let (priv_key, _) = generate_x25519_awg_keypair();
-                    vpn.amneziawg.private_key = priv_key;
-                    vpn.amneziawg.obfuscation = generate_awg_obfuscation();
+                    vpn.amneziawg.private_key = generate_x25519_awg_private_key();
+                    vpn.amneziawg.obfuscation = generate_awg_obfuscation_for(&awg_obf_overrides);
                     rotated.push("amneziawg");
                 }
                 if ssh_forwarding || all {
@@ -951,48 +988,39 @@ pub(super) fn cmd_server(
                 ))
             })?;
         }
-        ServerCommand::Enable { ids } => {
-            let ids = dedup_strings(ids);
-            mutate_state_and_report(state_path, secrets, move |state| {
-                for id in &ids {
-                    let _ = state.server(id)?;
-                }
-                for id in &ids {
-                    state.server_mut(id)?.enabled = true;
-                }
-                let action = if ids.len() == 1 {
-                    format!("Enabled server '{}'", ids[0])
-                } else {
-                    format!("Enabled {} servers ({})", ids.len(), ids.join(", "))
-                };
-                Ok(MutationMessage::with_note(
-                    action,
-                    " Run `kinveil deploy` to apply changes.",
-                ))
-            })?;
+        ServerCommand::Enable { ids } => set_servers_enabled(state_path, ids, true, secrets)?,
+        ServerCommand::Disable { ids } => set_servers_enabled(state_path, ids, false, secrets)?,
+        ServerCommand::Ssh {
+            id,
+            ssh_key,
+            command,
+        } => {
+            if let Some(ref key_path) = ssh_key {
+                validate_existing_ssh_identity_file(key_path, "--ssh-key")?;
+            }
+            let (server_ssh, effective_host, admin_key) = {
+                let (_lock, _pass, state) = load_locked_state(state_path, secrets)?;
+                let srv = state.server(&id)?;
+                (srv.ssh.clone(), srv.ssh_host(), state.admin_key.clone())
+            };
+            let auth = ssh_key
+                .as_deref()
+                .map_or(SshAuth::Vault(&admin_key), SshAuth::IdentityFile);
+            let status = run_ssh_interactive(&server_ssh, &effective_host, auth, &command)?;
+            if !status.success() {
+                bail!("SSH session on '{id}' exited with {status}");
+            }
         }
-        ServerCommand::Disable { ids } => {
+        ServerCommand::Remove {
+            ids,
+            wipe,
+            ssh_key,
+            yes,
+        } => {
             let ids = dedup_strings(ids);
-            mutate_state_and_report(state_path, secrets, move |state| {
-                for id in &ids {
-                    let _ = state.server(id)?;
-                }
-                for id in &ids {
-                    state.server_mut(id)?.enabled = false;
-                }
-                let action = if ids.len() == 1 {
-                    format!("Disabled server '{}'", ids[0])
-                } else {
-                    format!("Disabled {} servers ({})", ids.len(), ids.join(", "))
-                };
-                Ok(MutationMessage::with_note(
-                    action,
-                    " Run `kinveil deploy` to apply changes.",
-                ))
-            })?;
-        }
-        ServerCommand::Remove { ids, wipe, yes } => {
-            let ids = dedup_strings(ids);
+            if let Some(ref key_path) = ssh_key {
+                validate_existing_ssh_identity_file(key_path, "--ssh-key")?;
+            }
             let prompt = if ids.len() == 1 {
                 let id = &ids[0];
                 if wipe {
@@ -1024,10 +1052,14 @@ pub(super) fn cmd_server(
                 }
             }
             if wipe {
+                let auth = ssh_key
+                    .as_deref()
+                    .map_or(SshAuth::Vault(&state.admin_key), SshAuth::IdentityFile);
                 for id in &ids {
                     let srv = state.server(id)?;
-                    let cmd = remote_wipe_cmd(&srv.admin_ssh.user, srv.admin_ssh.port.get());
-                    let out = run_ssh(&srv.admin_ssh, &cmd, None)
+                    let cmd = remote_wipe_cmd(&srv.ssh.user, srv.ssh.port.get());
+                    let host = srv.ssh_host();
+                    let out = run_ssh(&srv.ssh, &host, auth, &cmd, None)
                         .with_context(|| format!("failed wiping server '{id}' before removal"))?;
                     if !out.stdout.trim().is_empty() {
                         println!("{}", out.stdout.trim());

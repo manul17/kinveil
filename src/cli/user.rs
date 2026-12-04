@@ -16,7 +16,7 @@ use super::{
 };
 use crate::crypto::{
     generate_awg_psk, generate_openssh_ed25519, generate_salamander_password, generate_spider_x,
-    generate_token, generate_uuid_v4, generate_x25519_awg_keypair,
+    generate_token, generate_uuid_v4, generate_x25519_awg_private_key,
 };
 use crate::deploy::ssh::format_known_hosts_entry;
 use crate::render::amneziawg::render_client_ini;
@@ -24,7 +24,8 @@ use crate::render::subscriptions::{
     SubVariant, render_subscription_body, render_subscription_lines_for_server,
 };
 use crate::state::{
-    SecretString, State, User, UserAmneziaWg, UserHysteria2, UserSshForwarding, UserVless,
+    EffectiveServerConfig, SecretString, Server, State, User, UserAmneziaWg, UserHysteria2,
+    UserSshForwarding, UserVless,
 };
 use crate::validate::{validate_for_deploy, validate_user_name};
 
@@ -52,12 +53,63 @@ fn load_user_share_info(
             "Warning: vault is not yet deploy-ready ({e}); run `kinveil deploy` before clients connect."
         );
     }
-    let has_ssh_fwd = state.servers.iter().any(|s| {
-        s.enabled
-            && s.effective_config(&state.settings, false)
-                .has_ssh_forwarding
-    });
+    let has_ssh_fwd = state
+        .servers
+        .iter()
+        .any(|s| s.enabled && state.effective_server_config(s).has_ssh_forwarding);
     Ok((state.user_subscription_url(user), has_ssh_fwd))
+}
+
+fn set_users_enabled(
+    state_path: &Path,
+    names: Vec<String>,
+    enabled: bool,
+    secrets: &mut SecretReader,
+) -> Result<()> {
+    let names = dedup_strings(names);
+    let verb = if enabled { "Enabled" } else { "Disabled" };
+    mutate_state_and_report(state_path, secrets, move |state| {
+        for name in &names {
+            let _ = state.user(name)?;
+        }
+        for name in &names {
+            state.user_mut(name)?.enabled = enabled;
+        }
+        let action = if names.len() == 1 {
+            format!("{verb} user '{}'", names[0])
+        } else {
+            format!("{verb} {} users ({})", names.len(), names.join(", "))
+        };
+        Ok(MutationMessage::with_note(
+            action,
+            " Run `kinveil deploy` to apply changes.",
+        ))
+    })
+}
+
+fn select_export_server<'a>(
+    state: &'a State,
+    server: Option<&str>,
+    proto_label: &str,
+    pred: impl Fn(&EffectiveServerConfig) -> bool,
+) -> Result<&'a Server> {
+    match server {
+        Some(id) => {
+            let s = state.server(id)?;
+            if !s.enabled {
+                bail!("server '{id}' is disabled");
+            }
+            if !pred(&state.effective_server_config(s)) {
+                bail!("server '{id}' does not have {proto_label} active");
+            }
+            Ok(s)
+        }
+        None => state
+            .servers
+            .iter()
+            .find(|s| s.enabled && pred(&state.effective_server_config(s)))
+            .ok_or_else(|| anyhow!("no enabled {proto_label} server found in state")),
+    }
 }
 
 fn print_user_details(state: &State, name: &str, user: &User) -> Result<()> {
@@ -65,7 +117,7 @@ fn print_user_details(state: &State, name: &str, user: &User) -> Result<()> {
         .created_at
         .format(&Rfc3339)
         .unwrap_or_else(|_| user.created_at.to_string());
-    let awg_cidr = state.settings.awg_user_cidr(user.uid)?;
+    let awg_cidr = state.settings().awg_user_cidr(user.uid)?;
     let awg_pub = user.amneziawg_public_key()?;
     let ssh_pub = user.ssh_public_key()?;
 
@@ -201,46 +253,8 @@ pub(super) fn cmd_user(
                 Ok(MutationMessage::plain(msg))
             })?;
         }
-        UserCommand::Enable { names } => {
-            let names = dedup_strings(names);
-            mutate_state_and_report(state_path, secrets, move |state| {
-                for name in &names {
-                    let _ = state.user(name)?;
-                }
-                for name in &names {
-                    state.user_mut(name)?.enabled = true;
-                }
-                let action = if names.len() == 1 {
-                    format!("Enabled user '{}'", names[0])
-                } else {
-                    format!("Enabled {} users ({})", names.len(), names.join(", "))
-                };
-                Ok(MutationMessage::with_note(
-                    action,
-                    " Run `kinveil deploy` to apply changes.",
-                ))
-            })?;
-        }
-        UserCommand::Disable { names } => {
-            let names = dedup_strings(names);
-            mutate_state_and_report(state_path, secrets, move |state| {
-                for name in &names {
-                    let _ = state.user(name)?;
-                }
-                for name in &names {
-                    state.user_mut(name)?.enabled = false;
-                }
-                let action = if names.len() == 1 {
-                    format!("Disabled user '{}'", names[0])
-                } else {
-                    format!("Disabled {} users ({})", names.len(), names.join(", "))
-                };
-                Ok(MutationMessage::with_note(
-                    action,
-                    " Run `kinveil deploy` to apply changes.",
-                ))
-            })?;
-        }
+        UserCommand::Enable { names } => set_users_enabled(state_path, names, true, secrets)?,
+        UserCommand::Disable { names } => set_users_enabled(state_path, names, false, secrets)?,
         UserCommand::Rotate {
             name,
             all,
@@ -272,7 +286,7 @@ pub(super) fn cmd_user(
                     rotated.push("hysteria2");
                 }
                 if amneziawg || all {
-                    let (awg_priv, _) = generate_x25519_awg_keypair();
+                    let awg_priv = generate_x25519_awg_private_key();
                     user.amneziawg = UserAmneziaWg {
                         private_key: awg_priv,
                         preshared_key: generate_awg_psk(),
@@ -413,26 +427,9 @@ pub(super) fn cmd_user(
                     println!("{body}");
                 }
                 ExportFormat::Amneziawg => {
-                    let srv = match server {
-                        Some(id) => {
-                            let s = state.server(&id)?;
-                            if !s.enabled {
-                                bail!("server '{id}' is disabled");
-                            }
-                            if !s.effective_config(&state.settings, false).has_amneziawg {
-                                bail!("server '{id}' does not have AmneziaWG active");
-                            }
-                            s
-                        }
-                        None => state
-                            .servers
-                            .iter()
-                            .find(|s| {
-                                s.enabled
-                                    && s.effective_config(&state.settings, false).has_amneziawg
-                            })
-                            .ok_or_else(|| anyhow!("no enabled AmneziaWG server found in state"))?,
-                    };
+                    let srv = select_export_server(&state, server.as_deref(), "AmneziaWG", |e| {
+                        e.has_amneziawg
+                    })?;
                     let ini = render_client_ini(&state, srv, user)?;
                     println!("{ini}");
                 }
@@ -440,39 +437,15 @@ pub(super) fn cmd_user(
                     if !user.enabled {
                         bail!("cannot export SSH forwarding credentials for disabled user {name}");
                     }
-                    let srv = match server {
-                        Some(id) => {
-                            let s = state.server(&id)?;
-                            if !s.enabled {
-                                bail!("server '{id}' is disabled");
-                            }
-                            if !s
-                                .effective_config(&state.settings, false)
-                                .has_ssh_forwarding
-                            {
-                                bail!("server '{id}' does not have ssh-forwarding active");
-                            }
-                            s
-                        }
-                        None => state
-                            .servers
-                            .iter()
-                            .find(|s| {
-                                s.enabled
-                                    && s.effective_config(&state.settings, false)
-                                        .has_ssh_forwarding
-                            })
-                            .ok_or_else(|| {
-                                anyhow!("no enabled ssh-forwarding server found in state")
-                            })?,
-                    };
+                    let srv =
+                        select_export_server(&state, server.as_deref(), "ssh-forwarding", |e| {
+                            e.has_ssh_forwarding
+                        })?;
                     let vpn = srv
                         .vpn
                         .as_ref()
                         .ok_or_else(|| anyhow!("server {} lacks vpn configuration", srv.id))?;
-                    let port = srv
-                        .effective_config(&state.settings, false)
-                        .ssh_forwarding_port;
+                    let port = state.effective_server_config(srv).ssh_forwarding_port;
                     let host_pub = vpn.ssh_forwarding.host_public_key()?;
                     let kh_line =
                         format_known_hosts_entry(&srv.public_ipv4.to_string(), port, &host_pub);

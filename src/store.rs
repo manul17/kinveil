@@ -7,21 +7,21 @@
 //! - **Schema check:** [`decode_state`] pre-probes `schema_version == 1` before full
 //!   deserialization; both outer `state.enc` JSON structs and embedded `config.toml` reject
 //!   unknown keys strictly (`#[serde(deny_unknown_fields)]`).
-//! - **Filesystem safety:** State files require `0700` non-symlink parent dirs, `0600`
-//!   non-symlink files, advisory `.state.enc.lock`, atomic temp-file writes with `fsync`,
-//!   and 20 retained rolling backups under `backups/`.
+//! - **Filesystem safety:** State files require non-symlink private parent dirs and files
+//!   (`0700`/`0600` on Unix; owner/`SYSTEM`/`Administrators`-only NTFS ACLs on newly created
+//!   dirs and vault writes on Windows), advisory `.state.enc.lock`, atomic temp-file writes
+//!   with `fsync`, and 20 retained rolling backups under `backups/`.
 
+use crate::platform;
 use crate::state::{SCHEMA_VERSION, State};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, anyhow, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::Rng as _;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tempfile::Builder as TempFileBuilder;
 use zeroize::Zeroizing;
 
 /// Envelope magic header for `kinveil` vaults.
@@ -55,45 +55,15 @@ impl Drop for StateLock {
     }
 }
 
-/// Returns the default encrypted vault path (`$XDG_DATA_HOME/kinveil/state.enc` or
-/// `~/.local/share/kinveil/state.enc`).
+/// Returns the default encrypted vault path (`$XDG_DATA_HOME/kinveil/state.enc`,
+/// `~/.local/share/kinveil/state.enc` on Unix, or `%LOCALAPPDATA%\kinveil\state.enc` on Windows).
 pub fn default_state_path() -> Result<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg)
-            .join("kinveil")
-            .join(DEFAULT_STATE_FILENAME));
-    }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("cannot determine default state path: HOME is not set"))?;
-    Ok(PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("kinveil")
-        .join(DEFAULT_STATE_FILENAME))
+    platform::default_state_path(DEFAULT_STATE_FILENAME)
 }
 
-/// Ensures `dir` exists as a private (`0o700`, non-symlink) directory.
+/// Verifies `dir` is an existing private (non-symlink, `0o700` on Unix) directory.
 pub fn verify_private_dir(dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("inspecting directory {}", dir.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "refusing to use symlinked state directory {}",
-            dir.display()
-        );
-    }
-    if !meta.is_dir() {
-        bail!("state parent path {} is not a directory", dir.display());
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        bail!(
-            "state directory {} has overly permissive mode {mode:04o}; expected 0700 (no group/other access)",
-            dir.display()
-        );
-    }
-    Ok(())
+    platform::verify_private_dir(dir, "state")
 }
 
 fn effective_parent(path: &Path) -> Result<&Path> {
@@ -106,35 +76,13 @@ fn effective_parent(path: &Path) -> Result<&Path> {
 
 fn ensure_private_parent(path: &Path) -> Result<&Path> {
     let parent = effective_parent(path)?;
-    if fs::symlink_metadata(parent).is_err() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(parent)
-            .with_context(|| format!("creating state directory {}", parent.display()))?;
-    }
-    verify_private_dir(parent)?;
+    platform::ensure_private_dir(parent, "state")?;
     Ok(parent)
 }
 
-/// Ensures `path` (if it exists) is a regular, non-symlink `0600` file.
+/// Verifies `path` is an existing regular, non-symlink private file (`0600` on Unix).
 pub fn verify_private_file(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting state file {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing to use symlinked state file {}", path.display());
-    }
-    if !meta.is_file() {
-        bail!("state path {} is not a regular file", path.display());
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        bail!(
-            "state file {} has overly permissive mode {mode:04o}; expected 0600 (no group/other access)",
-            path.display()
-        );
-    }
-    Ok(())
+    platform::verify_private_file(path, "state")
 }
 
 /// Acquires an exclusive advisory lock alongside `state_path` (`.state.enc.lock`).
@@ -146,13 +94,7 @@ pub fn acquire_state_lock(state_path: &Path) -> Result<StateLock> {
         .ok_or_else(|| anyhow!("invalid state filename in {}", state_path.display()))?;
     let lock_path = parent.join(format!(".{file_name}.lock"));
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
+    let file = platform::open_private_lock_file(&lock_path)
         .with_context(|| format!("opening lock file {}", lock_path.display()))?;
 
     match file.try_lock() {
@@ -334,7 +276,7 @@ pub fn read_encrypted_file(path: &Path, passphrase: &str) -> Result<State> {
     decode_state(&plaintext)
 }
 
-/// Atomically writes `state` encrypted with `passphrase` to `path` with mode `0600`.
+/// Atomically writes `state` encrypted with `passphrase` to `path` (`0600` on Unix; restricted NTFS ACL on Windows).
 pub fn write_encrypted_atomic(path: &Path, state: &State, passphrase: &str) -> Result<()> {
     let _parent = ensure_private_parent(path)?;
     let envelope = encrypt_state(state, passphrase)?;
@@ -366,7 +308,7 @@ fn parse_backup_revision(stem: &str, name: &str) -> Option<u64> {
 pub fn max_backup_revision(state_path: &Path) -> Result<u64> {
     let parent = effective_parent(state_path)?;
     let backup_dir = parent.join("backups");
-    if !backup_dir.exists() {
+    if fs::symlink_metadata(&backup_dir).is_err() {
         return Ok(0);
     }
     verify_private_dir(&backup_dir)?;
@@ -387,43 +329,49 @@ pub fn max_backup_revision(state_path: &Path) -> Result<u64> {
     Ok(max_rev)
 }
 
-/// Ensures the private `backups/` sibling directory exists with mode `0700`.
+/// Ensures the private `backups/` sibling directory exists (`0700` on Unix; restricted NTFS ACL on Windows).
 pub fn ensure_backup_dir(state_path: &Path) -> Result<PathBuf> {
     let parent = effective_parent(state_path)?;
     let backup_dir = parent.join("backups");
-    if fs::symlink_metadata(&backup_dir).is_err() {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&backup_dir)
-            .with_context(|| format!("creating backup directory {}", backup_dir.display()))?;
-    }
-    verify_private_dir(&backup_dir)?;
+    platform::ensure_private_dir(&backup_dir, "backup")?;
     Ok(backup_dir)
 }
 
-/// Writes `raw` ciphertext bytes atomically to `dest` with mode `0600`.
-pub fn write_ciphertext_atomic(dest: &Path, raw: &[u8]) -> Result<()> {
+fn write_ciphertext_atomic_inner(dest: &Path, raw: &[u8], strict_acl: bool) -> Result<()> {
     let parent = effective_parent(dest)?;
-    let mut tmp = TempFileBuilder::new()
-        .prefix(".kvel.")
-        .suffix(".tmp")
-        .permissions(fs::Permissions::from_mode(0o600))
-        .tempfile_in(parent)
+    let mut tmp = platform::create_private_tempfile_in(parent, ".kvel.", ".tmp", 0o600)
         .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    if let Err(err) = platform::restrict_private_file(tmp.path()) {
+        if strict_acl {
+            return Err(err);
+        }
+        eprintln!(
+            "Warning: could not apply strict private ACLs to {} ({err:#})",
+            dest.display()
+        );
+    }
     tmp.write_all(raw).context("writing temp file")?;
     tmp.as_file().sync_all().context("flushing temp file")?;
     tmp.persist(dest)
         .map_err(|e| anyhow!("persisting {}: {}", dest.display(), e.error))?;
-    let dir_handle = File::open(parent)
-        .with_context(|| format!("opening {} for directory fsync", parent.display()))?;
-    dir_handle
-        .sync_all()
-        .with_context(|| format!("fsyncing directory {}", parent.display()))?;
+    platform::sync_parent_dir(parent)?;
     Ok(())
 }
 
+/// Writes `raw` ciphertext bytes atomically to `dest` (`0600` on Unix; restricted NTFS ACL on Windows).
+pub fn write_ciphertext_atomic(dest: &Path, raw: &[u8]) -> Result<()> {
+    write_ciphertext_atomic_inner(dest, raw, true)
+}
+
+/// Writes `raw` ciphertext bytes atomically to an external backup path (best-effort NTFS ACL on
+/// Windows so removable FAT32/exFAT drives still succeed with a warning).
+pub fn write_ciphertext_atomic_best_effort(dest: &Path, raw: &[u8]) -> Result<()> {
+    write_ciphertext_atomic_inner(dest, raw, false)
+}
+
 /// Copies the current encrypted vault at `state_path` into `<parent>/backups/<stem>.<old_revision>.enc`
-/// (`0600`) before overwriting it, pruning older `<stem>.<rev>.enc` backups beyond the 20 newest revisions.
+/// (`0600` on Unix; restricted NTFS ACL on Windows) before overwriting it, pruning older
+/// `<stem>.<rev>.enc` backups beyond the 20 newest revisions.
 pub fn backup_existing_state(state_path: &Path, old_revision: u64) -> Result<()> {
     if fs::symlink_metadata(state_path).is_err() {
         return Ok(());

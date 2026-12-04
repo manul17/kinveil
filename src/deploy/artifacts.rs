@@ -1,35 +1,39 @@
 use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::crypto::sha256_hex;
+use crate::deploy::fetch_url_bytes;
+use crate::platform;
 use crate::state::ArtifactSettings;
 
-const XRAY_VERSION: &str = "v26.11.9";
+pub const XRAY_VERSION: &str = "v26.11.9";
 const XRAY_ZIP_URL: &str =
     "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip";
-const XRAY_ZIP_SHA256: &str = "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82";
-const XRAY_BIN_SHA256: &str = "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d";
-const XRAY_GEOIP_SHA256: &str = "283119b5c7679d3cc9a750e1b6da693ecfd42e5d5036b57f0c2d0505f76e36f4";
-const XRAY_GEOSITE_SHA256: &str =
+pub const XRAY_ZIP_SHA256: &str =
+    "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82";
+pub const XRAY_BIN_SHA256: &str =
+    "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d";
+pub const XRAY_GEOIP_SHA256: &str =
+    "283119b5c7679d3cc9a750e1b6da693ecfd42e5d5036b57f0c2d0505f76e36f4";
+pub const XRAY_GEOSITE_SHA256: &str =
     "daaae9760ab5e687845817967257a6e9883d42ac9c09f4b774a32bd5cb39b4d7";
 
 pub const AWG_VERSION: &str = "v3.1.20260828";
 const AWG_REPO_URL: &str = "https://github.com/amnezia-vpn/amneziawg-go.git";
-const AWG_COMMIT_SHA1: &str = "b5928efb6ca19f0153958460c3d141f04abc5c2e";
-const AWG_PREBUILT_URL: Option<&str> = Some(concat!(
+pub const AWG_COMMIT_SHA1: &str = "b5928efb6ca19f0153958460c3d141f04abc5c2e";
+const AWG_PREBUILT_URL: &str = concat!(
     env!("CARGO_PKG_REPOSITORY"),
     "/releases/download/v",
     env!("CARGO_PKG_VERSION"),
     "/amneziawg-go-v3.1.20260828-linux-amd64"
-));
-const AWG_PREBUILT_SHA256: Option<&str> =
-    Some("fa81c45e5a54ea73b09aad93cc2dc69b2f51f673fc62f9cf2b7482fa9472ad66");
+);
+pub const AWG_PREBUILT_SHA256: &str =
+    "fa81c45e5a54ea73b09aad93cc2dc69b2f51f673fc62f9cf2b7482fa9472ad66";
+
 const MAX_XRAY_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_XRAY_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_GEODATA_BYTES: u64 = 64 * 1024 * 1024;
@@ -44,7 +48,7 @@ pub struct ArtifactStatus {
     pub awg_path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct XrayArtifacts {
     pub bin_bytes: Vec<u8>,
     pub bin_sha256: String,
@@ -54,7 +58,7 @@ pub struct XrayArtifacts {
     pub geosite_sha256: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeArtifacts {
     pub xray_bytes: Vec<u8>,
     pub xray_sha256: String,
@@ -66,35 +70,6 @@ pub struct RuntimeArtifacts {
     pub awg_sha256: String,
 }
 
-fn download_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
-        .build()
-        .into()
-}
-
-pub(crate) fn artifacts_cache_dir() -> Result<PathBuf> {
-    if let Some(override_dir) = read_nonempty_env("KINVEIL_CACHE_DIR") {
-        return Ok(PathBuf::from(override_dir));
-    }
-    if let Some(xdg) = read_nonempty_env("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(xdg).join("kinveil").join("artifacts"));
-    }
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| anyhow!("cannot determine HOME directory for artifact cache"))?;
-    Ok(PathBuf::from(home)
-        .join(".cache")
-        .join("kinveil")
-        .join("artifacts"))
-}
-
-fn read_nonempty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-}
-
 fn normalize_sha256_hex(input: &str, label: &str) -> Result<String> {
     let normalized = input.trim().to_ascii_lowercase();
     if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -104,31 +79,19 @@ fn normalize_sha256_hex(input: &str, label: &str) -> Result<String> {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    if fs::symlink_metadata(dir).is_err() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("inspecting cache directory {}", dir.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!(
-            "refusing to use symlinked cache directory {}",
-            dir.display()
-        );
-    }
-    if !meta.is_dir() {
-        bail!("cache path {} is not a directory", dir.display());
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        bail!(
-            "cache directory {} has overly permissive mode {mode:04o}; expected 0700",
-            dir.display()
-        );
-    }
+    platform::ensure_private_dir(dir, "cache")
+}
+
+fn write_atomic_bytes(dest: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow!("missing parent directory for {}", dest.display()))?;
+    ensure_private_dir(parent)?;
+    let mut tmp = platform::create_private_tempfile_in(parent, ".tmp.", "", mode)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest)
+        .map_err(|e| anyhow!("persisting {}: {}", dest.display(), e.error))?;
     Ok(())
 }
 
@@ -138,30 +101,56 @@ fn write_atomic_file(
     mode: u32,
     sha256_file: Option<(&Path, &str)>,
 ) -> Result<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow!("missing parent directory for {}", dest.display()))?;
-    ensure_private_dir(parent)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".tmp.")
-        .permissions(fs::Permissions::from_mode(mode))
-        .tempfile_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dest)
-        .map_err(|e| anyhow!("persisting {}: {}", dest.display(), e.error))?;
+    write_atomic_bytes(dest, bytes, mode)?;
     if let Some((sidecar, hex)) = sha256_file {
-        fs::write(sidecar, format!("{hex}\n"))?;
+        write_atomic_bytes(sidecar, format!("{hex}\n").as_bytes(), 0o644)?;
     }
     Ok(())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let meta =
+        fs::metadata(path).with_context(|| format!("inspecting {label} at {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{label} at {} is not a regular file", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "{label} at {} exceeds size limit ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    let f =
+        fs::File::open(path).with_context(|| format!("opening {label} at {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "{label} at {} exceeds size limit ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    Ok(bytes)
 }
 
 fn read_cached_if_valid(
     bin_path: &Path,
     sidecar_path: &Path,
     required_sha256: Option<&str>,
+    max_bytes: u64,
+    verify_elf: bool,
+    label: &str,
 ) -> Result<Option<(Vec<u8>, String)>> {
-    if !bin_path.is_file() || !sidecar_path.is_file() {
+    let Ok(bin_meta) = fs::symlink_metadata(bin_path) else {
+        return Ok(None);
+    };
+    let Ok(sidecar_meta) = fs::symlink_metadata(sidecar_path) else {
+        return Ok(None);
+    };
+    if !bin_meta.file_type().is_file()
+        || !sidecar_meta.file_type().is_file()
+        || bin_meta.len() > max_bytes
+    {
         return Ok(None);
     }
     if let Some(parent) = bin_path.parent() {
@@ -178,7 +167,10 @@ fn read_cached_if_valid(
     {
         return Ok(None);
     }
-    let bytes = fs::read(bin_path)?;
+    let bytes = read_bounded_file(bin_path, max_bytes, label)?;
+    if verify_elf && verify_linux_amd64_elf(&bytes, label).is_err() {
+        return Ok(None);
+    }
     let actual = sha256_hex(&bytes);
     if actual != expected {
         return Ok(None);
@@ -200,8 +192,13 @@ fn verify_linux_amd64_elf(bytes: &[u8], name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_local_elf_override(env_name: &str, path: &str, label: &str) -> Result<(Vec<u8>, String)> {
-    let bytes = fs::read(path).with_context(|| format!("failed to read {env_name} at {path}"))?;
+fn read_local_elf_override(
+    env_name: &str,
+    path: &str,
+    label: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, String)> {
+    let bytes = read_bounded_file(Path::new(path), max_bytes, env_name)?;
     verify_linux_amd64_elf(&bytes, label)?;
     let hex = sha256_hex(&bytes);
     Ok((bytes, hex))
@@ -233,7 +230,7 @@ fn custom_xray_cache_pair(
     cache_dir: &Path,
     zip_sha256: &str,
 ) -> Result<(PathBuf, PathBuf, String)> {
-    let norm = normalize_sha256_hex(zip_sha256, "artifacts.xray_zip_sha256")?;
+    let norm = normalize_sha256_hex(zip_sha256, "artifacts.xray_zip.sha256")?;
     let prefix = &norm[..16];
     Ok((
         cache_dir.join(format!("xray-custom-{prefix}-linux-amd64")),
@@ -282,7 +279,7 @@ pub fn default_awg_cache_pair(cache_dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn custom_awg_cache_pair(cache_dir: &Path, sha256: &str) -> Result<(PathBuf, PathBuf, String)> {
-    let norm = normalize_sha256_hex(sha256, "artifacts.amneziawg_sha256")?;
+    let norm = normalize_sha256_hex(sha256, "artifacts.amneziawg.sha256")?;
     let prefix = &norm[..16];
     Ok((
         cache_dir.join(format!("amneziawg-go-custom-{prefix}-linux-amd64")),
@@ -337,7 +334,9 @@ fn read_bundled_if_valid(
 }
 
 fn has_valid_cached_file(bin_path: &Path, sidecar_path: &Path, required_sha: Option<&str>) -> bool {
-    bin_path.is_file()
+    fs::symlink_metadata(bin_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
         && fs::read_to_string(sidecar_path).ok().is_some_and(|s| {
             let trimmed = s.trim();
             match required_sha {
@@ -352,21 +351,22 @@ pub fn inspect_artifact_status(
     need_xray_geodata: bool,
     need_country_geoip: bool,
 ) -> Result<ArtifactStatus> {
-    let cache_dir = artifacts_cache_dir()?;
+    let cache_dir = platform::artifacts_cache_dir()?;
     let bundled_dirs = default_bundled_artifact_dirs();
     let need_geoip = need_xray_geodata || need_country_geoip;
     let need_geosite = need_xray_geodata;
 
-    let (xray_cached, xray_path, zip_geoip_ok, zip_geosite_ok) = if let Some(p) =
-        read_nonempty_env("KINVEIL_XRAY_BIN")
-    {
+    let xray_env = platform::read_nonempty_env("KINVEIL_XRAY_BIN");
+    let xray_env_set = xray_env.is_some();
+
+    let (xray_cached, xray_path, zip_geoip_ok, zip_geosite_ok) = if let Some(p) = xray_env {
         let pb = PathBuf::from(p);
         let dir = pb.parent();
         let geoip_ok = !need_geoip || dir.is_some_and(|d| d.join("geoip.dat").is_file());
         let geosite_ok = !need_geosite || dir.is_some_and(|d| d.join("geosite.dat").is_file());
         (pb.is_file(), pb, geoip_ok, geosite_ok)
-    } else if let Some(zip_sha) = artifacts.xray_zip_sha256.as_deref() {
-        let (bin, sha, norm_zip) = custom_xray_cache_pair(&cache_dir, zip_sha)?;
+    } else if let Some(pin) = &artifacts.xray_zip {
+        let (bin, sha, norm_zip) = custom_xray_cache_pair(&cache_dir, &pin.sha256)?;
         let ((geoip, geoip_sha), (geosite, geosite_sha)) =
             custom_xray_geodata_cache_pairs(&cache_dir, &norm_zip);
         let bin_ok = has_valid_cached_file(&bin, &sha, None);
@@ -417,54 +417,56 @@ pub fn inspect_artifact_status(
         (bin_ok, resolved_path, geoip_ok, geosite_ok)
     };
 
-    let xray_env_set = read_nonempty_env("KINVEIL_XRAY_BIN").is_some();
     let geoip_ok = if !need_geoip {
         true
-    } else if !xray_env_set && let Some(sha) = artifacts.geoip_sha256.as_deref() {
+    } else if !xray_env_set && let Some(pin) = &artifacts.geoip {
         let (dat, sidecar, norm) =
-            custom_geodata_cache_pair(&cache_dir, "geoip", sha, "artifacts.geoip_sha256")?;
+            custom_geodata_cache_pair(&cache_dir, "geoip", &pin.sha256, "artifacts.geoip.sha256")?;
         has_valid_cached_file(&dat, &sidecar, Some(&norm))
     } else {
         zip_geoip_ok
     };
     let geosite_ok = if !need_geosite {
         true
-    } else if !xray_env_set && let Some(sha) = artifacts.geosite_sha256.as_deref() {
-        let (dat, sidecar, norm) =
-            custom_geodata_cache_pair(&cache_dir, "geosite", sha, "artifacts.geosite_sha256")?;
+    } else if !xray_env_set && let Some(pin) = &artifacts.geosite {
+        let (dat, sidecar, norm) = custom_geodata_cache_pair(
+            &cache_dir,
+            "geosite",
+            &pin.sha256,
+            "artifacts.geosite.sha256",
+        )?;
         has_valid_cached_file(&dat, &sidecar, Some(&norm))
     } else {
         zip_geosite_ok
     };
     let geodata_cached = geoip_ok && geosite_ok;
 
-    let (awg_cached, awg_path) = if let Some(p) = read_nonempty_env("KINVEIL_AMNEZIAWG_BIN") {
-        let pb = PathBuf::from(p);
-        (pb.is_file(), pb)
-    } else if let Some(custom_sha) = artifacts.amneziawg_sha256.as_deref() {
-        let (bin, sha, norm_sha) = custom_awg_cache_pair(&cache_dir, custom_sha)?;
-        let ok = has_valid_cached_file(&bin, &sha, Some(&norm_sha));
-        (ok, bin)
-    } else {
-        let (bin, sha) = default_awg_cache_pair(&cache_dir);
-        let cached_ok = has_valid_cached_file(&bin, &sha, AWG_PREBUILT_SHA256);
-        if cached_ok {
-            (true, bin)
-        } else if let Some(req) = AWG_PREBUILT_SHA256
-            && let Some((bundled_path, _, _)) = read_bundled_if_valid(
+    let (awg_cached, awg_path) =
+        if let Some(p) = platform::read_nonempty_env("KINVEIL_AMNEZIAWG_BIN") {
+            let pb = PathBuf::from(p);
+            (pb.is_file(), pb)
+        } else if let Some(pin) = &artifacts.amneziawg {
+            let (bin, sha, norm_sha) = custom_awg_cache_pair(&cache_dir, &pin.sha256)?;
+            let ok = has_valid_cached_file(&bin, &sha, Some(&norm_sha));
+            (ok, bin)
+        } else {
+            let (bin, sha) = default_awg_cache_pair(&cache_dir);
+            let cached_ok = has_valid_cached_file(&bin, &sha, Some(AWG_PREBUILT_SHA256));
+            if cached_ok {
+                (true, bin)
+            } else if let Some((bundled_path, _, _)) = read_bundled_if_valid(
                 &bundled_dirs,
                 &format!("amneziawg-go-{AWG_VERSION}-linux-amd64"),
-                req,
+                AWG_PREBUILT_SHA256,
                 MAX_AWG_BINARY_BYTES,
                 true,
                 "bundled amneziawg-go",
-            )
-        {
-            (true, bundled_path)
-        } else {
-            (false, bin)
-        }
-    };
+            ) {
+                (true, bundled_path)
+            } else {
+                (false, bin)
+            }
+        };
 
     Ok(ArtifactStatus {
         xray_cached,
@@ -475,42 +477,28 @@ pub fn inspect_artifact_status(
     })
 }
 
-fn ensure_paired_override<'a>(
-    url: Option<&'a str>,
-    sha: Option<&'a str>,
-    msg: &str,
-) -> Result<Option<(&'a str, &'a str)>> {
-    match (url, sha) {
-        (Some(u), Some(s)) => Ok(Some((u, s))),
-        (None, None) => Ok(None),
-        _ => bail!("{msg}"),
-    }
-}
-
 fn ensure_standalone_geodata(
     cache_dir: &Path,
     kind: &str,
     url: &str,
     raw_sha256: &str,
     sha_field: &str,
+    https_only: bool,
 ) -> Result<(Vec<u8>, String)> {
     let (dat_path, sidecar_path, expected_sha) =
         custom_geodata_cache_pair(cache_dir, kind, raw_sha256, sha_field)?;
-    if let Some(hit) = read_cached_if_valid(&dat_path, &sidecar_path, Some(&expected_sha))? {
+    if let Some(hit) = read_cached_if_valid(
+        &dat_path,
+        &sidecar_path,
+        Some(&expected_sha),
+        MAX_GEODATA_BYTES,
+        false,
+        &format!("cached {kind}.dat"),
+    )? {
         return Ok(hit);
     }
     eprintln!("Downloading custom {kind}.dat from {url}...");
-    let agent = download_agent();
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed to download {kind}.dat from {url}"))?;
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_GEODATA_BYTES)
-        .read_to_vec()
-        .with_context(|| format!("failed reading {kind}.dat body from {url}"))?;
+    let bytes = fetch_url_bytes(url, MAX_GEODATA_BYTES, https_only, &format!("{kind}.dat"))?;
     let actual_sha = sha256_hex(&bytes);
     if actual_sha != expected_sha {
         bail!("{kind}.dat SHA-256 mismatch: expected {expected_sha}, got {actual_sha}");
@@ -526,22 +514,19 @@ fn ensure_xray_artifacts(
     need_geoip: bool,
     need_geosite: bool,
 ) -> Result<XrayArtifacts> {
-    let custom_bin = read_nonempty_env("KINVEIL_XRAY_BIN");
-    let zip_source = ensure_paired_override(
-        artifacts.xray_zip_url.as_deref(),
-        artifacts.xray_zip_sha256.as_deref(),
-        "artifacts.xray_zip_url and artifacts.xray_zip_sha256 must both be set when overriding Xray-core",
-    )?;
-    let custom_geoip = ensure_paired_override(
-        artifacts.geoip_url.as_deref(),
-        artifacts.geoip_sha256.as_deref(),
-        "artifacts.geoip_url and artifacts.geoip_sha256 must both be set when overriding geoip.dat",
-    )?;
-    let custom_geosite = ensure_paired_override(
-        artifacts.geosite_url.as_deref(),
-        artifacts.geosite_sha256.as_deref(),
-        "artifacts.geosite_url and artifacts.geosite_sha256 must both be set when overriding geosite.dat",
-    )?;
+    let custom_bin = platform::read_nonempty_env("KINVEIL_XRAY_BIN");
+    let zip_source = artifacts
+        .xray_zip
+        .as_ref()
+        .map(|p| (p.url.as_str(), p.sha256.as_str()));
+    let custom_geoip = artifacts
+        .geoip
+        .as_ref()
+        .map(|p| (p.url.as_str(), p.sha256.as_str()));
+    let custom_geosite = artifacts
+        .geosite
+        .as_ref()
+        .map(|p| (p.url.as_str(), p.sha256.as_str()));
     let bundled_dirs = default_bundled_artifact_dirs();
     ensure_xray_artifacts_with_geodata(
         cache_dir,
@@ -553,6 +538,7 @@ fn ensure_xray_artifacts(
         need_xray,
         need_geoip,
         need_geosite,
+        true,
     )
 }
 
@@ -588,15 +574,11 @@ fn read_adjacent_geodata(bin_path: &Path, filename: &str) -> Result<(Vec<u8>, St
         .parent()
         .ok_or_else(|| anyhow!("cannot resolve parent directory of {}", bin_path.display()))?;
     let dat_path = dir.join(filename);
-    let bytes = fs::read(&dat_path).with_context(|| {
-        format!(
-            "failed reading {filename} next to KINVEIL_XRAY_BIN at {}",
-            dat_path.display()
-        )
-    })?;
-    if bytes.len() as u64 > MAX_GEODATA_BYTES {
-        bail!("{filename} at {} exceeds size limit", dat_path.display());
-    }
+    let bytes = read_bounded_file(
+        &dat_path,
+        MAX_GEODATA_BYTES,
+        &format!("{filename} next to KINVEIL_XRAY_BIN"),
+    )?;
     let hex = sha256_hex(&bytes);
     Ok((bytes, hex))
 }
@@ -612,10 +594,11 @@ pub fn ensure_xray_artifacts_with_geodata(
     need_xray: bool,
     need_geoip: bool,
     need_geosite: bool,
+    https_only: bool,
 ) -> Result<XrayArtifacts> {
     if let Some(custom) = custom_bin {
         let (bin_bytes, bin_sha256) = if need_xray {
-            read_local_elf_override("KINVEIL_XRAY_BIN", custom, "xray")?
+            read_local_elf_override("KINVEIL_XRAY_BIN", custom, "xray", MAX_XRAY_BINARY_BYTES)?
         } else {
             (Vec::new(), String::new())
         };
@@ -646,7 +629,8 @@ pub fn ensure_xray_artifacts_with_geodata(
             "geoip",
             url,
             sha,
-            "artifacts.geoip_sha256",
+            "artifacts.geoip.sha256",
+            https_only,
         )?)
     } else {
         None
@@ -657,7 +641,8 @@ pub fn ensure_xray_artifacts_with_geodata(
             "geosite",
             url,
             sha,
-            "artifacts.geosite_sha256",
+            "artifacts.geosite.sha256",
+            https_only,
         )?)
     } else {
         None
@@ -669,12 +654,11 @@ pub fn ensure_xray_artifacts_with_geodata(
         let (geoip_bytes, geoip_sha256) = standalone_geoip.unwrap_or_default();
         let (geosite_bytes, geosite_sha256) = standalone_geosite.unwrap_or_default();
         return Ok(XrayArtifacts {
-            bin_bytes: Vec::new(),
-            bin_sha256: String::new(),
             geoip_bytes,
             geoip_sha256,
             geosite_bytes,
             geosite_sha256,
+            ..XrayArtifacts::default()
         });
     }
 
@@ -722,7 +706,14 @@ pub fn ensure_xray_artifacts_with_geodata(
     };
 
     let bin_hit = if need_xray {
-        match read_cached_if_valid(&bin_path, &bin_sidecar, expected_bin_sha)? {
+        match read_cached_if_valid(
+            &bin_path,
+            &bin_sidecar,
+            expected_bin_sha,
+            MAX_XRAY_BINARY_BYTES,
+            true,
+            "cached xray",
+        )? {
             Some(hit) => Some(hit),
             None if custom_zip_source.is_none() => read_bundled_if_valid(
                 bundled_dirs,
@@ -742,7 +733,14 @@ pub fn ensure_xray_artifacts_with_geodata(
     let geoip_hit = if standalone_geoip.is_some() {
         standalone_geoip
     } else {
-        match read_cached_if_valid(&geoip_path, &geoip_sidecar, expected_geoip_sha)? {
+        match read_cached_if_valid(
+            &geoip_path,
+            &geoip_sidecar,
+            expected_geoip_sha,
+            MAX_GEODATA_BYTES,
+            false,
+            "cached geoip.dat",
+        )? {
             Some(hit) => Some(hit),
             None if custom_zip_source.is_none() => read_bundled_if_valid(
                 bundled_dirs,
@@ -760,7 +758,14 @@ pub fn ensure_xray_artifacts_with_geodata(
     let geosite_hit = if standalone_geosite.is_some() {
         standalone_geosite
     } else {
-        match read_cached_if_valid(&geosite_path, &geosite_sidecar, expected_geosite_sha)? {
+        match read_cached_if_valid(
+            &geosite_path,
+            &geosite_sidecar,
+            expected_geosite_sha,
+            MAX_GEODATA_BYTES,
+            false,
+            "cached geosite.dat",
+        )? {
             Some(hit) => Some(hit),
             None if custom_zip_source.is_none() => read_bundled_if_valid(
                 bundled_dirs,
@@ -805,17 +810,7 @@ pub fn ensure_xray_artifacts_with_geodata(
     } else {
         eprintln!("Downloading Xray-core {XRAY_VERSION} from {url}...");
     }
-    let agent = download_agent();
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed to download Xray-core from {url}"))?;
-    let zip_bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_XRAY_ZIP_BYTES)
-        .read_to_vec()
-        .context("failed reading Xray-core release zip body")?;
+    let zip_bytes = fetch_url_bytes(url, MAX_XRAY_ZIP_BYTES, https_only, "Xray-core zip")?;
 
     let actual_zip_sha = sha256_hex(&zip_bytes);
     if actual_zip_sha != expected_zip_sha {
@@ -901,19 +896,6 @@ pub fn ensure_xray_artifacts_with_geodata(
     })
 }
 
-fn fetch_awg_url_bytes(url: &str) -> Result<Vec<u8>> {
-    let agent = download_agent();
-    let mut resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("failed to download amneziawg-go from {url}"))?;
-    resp.body_mut()
-        .with_config()
-        .limit(MAX_AWG_BINARY_BYTES)
-        .read_to_vec()
-        .with_context(|| format!("failed reading amneziawg-go body from {url}"))
-}
-
 fn verify_awg_binary_bytes(bytes: &[u8], expected_sha256: &str) -> Result<String> {
     let expected = normalize_sha256_hex(expected_sha256, "amneziawg-go")?;
     let actual_sha = sha256_hex(bytes);
@@ -931,40 +913,30 @@ pub struct PrebuiltAwgSource {
     pub allow_fallback_to_go_build: bool,
 }
 
-pub fn has_prebuilt_awg_source(artifacts: &ArtifactSettings) -> bool {
-    read_nonempty_env("KINVEIL_AMNEZIAWG_BIN").is_some()
-        || artifacts.amneziawg_url.is_some()
-        || AWG_PREBUILT_URL.is_some()
-}
-
 fn ensure_awg_bytes(cache_dir: &Path, artifacts: &ArtifactSettings) -> Result<(Vec<u8>, String)> {
-    let custom_bin = read_nonempty_env("KINVEIL_AMNEZIAWG_BIN");
-    let prebuilt = match (
-        artifacts.amneziawg_url.as_deref(),
-        artifacts.amneziawg_sha256.as_deref(),
-    ) {
-        (Some(url), Some(sha)) => Some(PrebuiltAwgSource {
-            url: url.to_owned(),
-            sha256: sha.to_owned(),
+    let custom_bin = platform::read_nonempty_env("KINVEIL_AMNEZIAWG_BIN");
+    let prebuilt = match &artifacts.amneziawg {
+        Some(pin) => PrebuiltAwgSource {
+            url: pin.url.clone(),
+            sha256: pin.sha256.clone(),
             custom_cache: true,
             allow_fallback_to_go_build: false,
-        }),
-        (None, None) => {
-            AWG_PREBUILT_URL
-                .zip(AWG_PREBUILT_SHA256)
-                .map(|(url, sha)| PrebuiltAwgSource {
-                    url: url.to_owned(),
-                    sha256: sha.to_owned(),
-                    custom_cache: false,
-                    allow_fallback_to_go_build: true,
-                })
-        }
-        _ => bail!(
-            "artifacts.amneziawg_url and artifacts.amneziawg_sha256 must both be set when overriding amneziawg-go"
-        ),
+        },
+        None => PrebuiltAwgSource {
+            url: AWG_PREBUILT_URL.to_owned(),
+            sha256: AWG_PREBUILT_SHA256.to_owned(),
+            custom_cache: false,
+            allow_fallback_to_go_build: true,
+        },
     };
     let bundled_dirs = default_bundled_artifact_dirs();
-    ensure_awg_bytes_inner(cache_dir, &bundled_dirs, custom_bin.as_deref(), prebuilt)
+    ensure_awg_bytes_inner(
+        cache_dir,
+        &bundled_dirs,
+        custom_bin.as_deref(),
+        Some(prebuilt),
+        true,
+    )
 }
 
 pub fn ensure_awg_bytes_inner(
@@ -972,9 +944,15 @@ pub fn ensure_awg_bytes_inner(
     bundled_dirs: &[PathBuf],
     custom_bin: Option<&str>,
     prebuilt: Option<PrebuiltAwgSource>,
+    https_only: bool,
 ) -> Result<(Vec<u8>, String)> {
     if let Some(custom) = custom_bin {
-        return read_local_elf_override("KINVEIL_AMNEZIAWG_BIN", custom, "amneziawg-go");
+        return read_local_elf_override(
+            "KINVEIL_AMNEZIAWG_BIN",
+            custom,
+            "amneziawg-go",
+            MAX_AWG_BINARY_BYTES,
+        );
     }
 
     let (bin_path, sidecar_path, required_sha) = match prebuilt.as_ref() {
@@ -993,7 +971,14 @@ pub fn ensure_awg_bytes_inner(
         }
     };
 
-    if let Some(hit) = read_cached_if_valid(&bin_path, &sidecar_path, required_sha.as_deref())? {
+    if let Some(hit) = read_cached_if_valid(
+        &bin_path,
+        &sidecar_path,
+        required_sha.as_deref(),
+        MAX_AWG_BINARY_BYTES,
+        true,
+        "cached amneziawg-go",
+    )? {
         return Ok(hit);
     }
     if prebuilt.as_ref().is_some_and(|s| !s.custom_cache)
@@ -1015,7 +1000,7 @@ pub fn ensure_awg_bytes_inner(
         } else {
             eprintln!("Downloading amneziawg-go {AWG_VERSION} from {}...", src.url);
         }
-        match fetch_awg_url_bytes(&src.url) {
+        match fetch_url_bytes(&src.url, MAX_AWG_BINARY_BYTES, https_only, "amneziawg-go") {
             Ok(awg_bytes) => {
                 // Integrity/format failures abort unconditionally instead of falling back to Go build.
                 let hex = verify_awg_binary_bytes(&awg_bytes, &src.sha256)?;
@@ -1031,34 +1016,31 @@ pub fn ensure_awg_bytes_inner(
         }
     }
 
-    let go_ok = Command::new("go")
+    let go_ok = platform::sanitized_command("go")
         .arg("version")
+        .stdin(Stdio::null())
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let git_ok = Command::new("git")
+    let git_ok = platform::sanitized_command("git")
         .arg("--version")
+        .stdin(Stdio::null())
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !go_ok || !git_ok {
         bail!(
-            "local Go toolchain ('go') and 'git' are required to compile amneziawg-go {AWG_VERSION} for linux/amd64 when no prebuilt artifact is configured; set KINVEIL_AMNEZIAWG_BIN or configure [artifacts] in `kinveil config`"
+            "local Go toolchain ('go') and 'git' are required to compile amneziawg-go {AWG_VERSION} for linux/amd64 when no prebuilt artifact is configured; set KINVEIL_AMNEZIAWG_BIN or configure [artifacts.amneziawg] in `kinveil config`"
         );
     }
 
     ensure_private_dir(cache_dir)?;
-    let build_dir = tempfile::Builder::new()
-        .prefix(".build-awg-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(cache_dir)?;
+    let build_dir = platform::create_private_tempdir_in(cache_dir, ".build-awg-")?;
     let build_root = build_dir.path();
 
     let src_dir = build_root.join("src");
     eprintln!("Cloning amneziawg-go {AWG_VERSION} from {AWG_REPO_URL}...");
-    let clone = Command::new("git")
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH")
+    let clone = platform::sanitized_command("git")
         .env_remove("GIT_SSH_COMMAND")
         .env_remove("GIT_EXTERNAL_DIFF")
         .args([
@@ -1070,6 +1052,7 @@ pub fn ensure_awg_bytes_inner(
             AWG_REPO_URL,
         ])
         .arg(&src_dir)
+        .stdin(Stdio::null())
         .output()?;
     if !clone.status.success() {
         bail!(
@@ -1078,11 +1061,10 @@ pub fn ensure_awg_bytes_inner(
         );
     }
 
-    let rev = Command::new("git")
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH")
+    let rev = platform::sanitized_command("git")
         .current_dir(&src_dir)
         .args(["rev-parse", "HEAD"])
+        .stdin(Stdio::null())
         .output()?;
     if !rev.status.success() {
         bail!("failed verifying checked out amneziawg-go commit");
@@ -1096,9 +1078,7 @@ pub fn ensure_awg_bytes_inner(
 
     let out_bin = build_root.join("amneziawg-go");
     eprintln!("Building static linux/amd64 amneziawg-go binary locally...");
-    let build = Command::new("go")
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH")
+    let build = platform::sanitized_command("go")
         .current_dir(&src_dir)
         .env("CGO_ENABLED", "0")
         .env("GOOS", "linux")
@@ -1112,6 +1092,7 @@ pub fn ensure_awg_bytes_inner(
         ])
         .arg(&out_bin)
         .arg(".")
+        .stdin(Stdio::null())
         .output()?;
     if !build.status.success() {
         bail!(
@@ -1120,7 +1101,7 @@ pub fn ensure_awg_bytes_inner(
         );
     }
 
-    let awg_bytes = fs::read(&out_bin)?;
+    let awg_bytes = read_bounded_file(&out_bin, MAX_AWG_BINARY_BYTES, "built amneziawg-go")?;
     verify_linux_amd64_elf(&awg_bytes, "built amneziawg-go")?;
     let hex = sha256_hex(&awg_bytes);
     let (def_bin, def_sidecar) = default_awg_cache_pair(cache_dir);
@@ -1135,20 +1116,13 @@ pub fn prepare_artifacts(
     need_awg: bool,
     artifacts: &ArtifactSettings,
 ) -> Result<RuntimeArtifacts> {
-    let cache_dir = artifacts_cache_dir()?;
+    let cache_dir = platform::artifacts_cache_dir()?;
     let need_geoip = need_xray_geodata || need_country_geoip;
     let need_geosite = need_xray_geodata;
     let xray = if need_xray || need_geoip {
         ensure_xray_artifacts(&cache_dir, artifacts, need_xray, need_geoip, need_geosite)?
     } else {
-        XrayArtifacts {
-            bin_bytes: Vec::new(),
-            bin_sha256: String::new(),
-            geoip_bytes: Vec::new(),
-            geoip_sha256: String::new(),
-            geosite_bytes: Vec::new(),
-            geosite_sha256: String::new(),
-        }
+        XrayArtifacts::default()
     };
     let (awg_bytes, awg_sha256) = if need_awg {
         ensure_awg_bytes(&cache_dir, artifacts)?

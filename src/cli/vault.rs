@@ -8,13 +8,16 @@ use anyhow::{Context, Result, bail};
 use time::format_description::well_known::Rfc3339;
 
 use super::secrets::{SecretReader, confirm_destructive};
-use super::{load_locked_state, print_backup_reminder, print_servers_section, print_users_section};
+use super::{
+    load_locked_state, print_backup_reminder, print_servers_section, print_users_section,
+    read_private_key_file,
+};
 use crate::render::caddy::format_routing_summary;
-use crate::state::{State, now_utc_seconds};
+use crate::state::{AdminSshKey, State, now_utc_seconds};
 use crate::store::{
     acquire_state_lock, backup_existing_state, commit_state_mutation, decode_state, decrypt_bytes,
     ensure_backup_dir, max_backup_revision, read_encrypted_file, verify_private_file,
-    write_ciphertext_atomic, write_encrypted_atomic,
+    write_ciphertext_atomic, write_ciphertext_atomic_best_effort, write_encrypted_atomic,
 };
 use crate::validate::{validate_base_path, validate_for_deploy, validate_hostname, validate_state};
 
@@ -22,6 +25,7 @@ pub(super) fn cmd_init(
     state_path: &Path,
     domain: Option<String>,
     base_path: Option<String>,
+    ssh_key: Option<PathBuf>,
     secrets: &mut SecretReader,
 ) -> Result<()> {
     let domain = match domain {
@@ -45,24 +49,37 @@ pub(super) fn cmd_init(
             Ok::<String, anyhow::Error>(trimmed)
         })
         .transpose()?;
+    let imported_admin_key = ssh_key
+        .map(|p| {
+            let pem = read_private_key_file(&p, "--ssh-key")?;
+            AdminSshKey::from_private_key_pem(&pem)
+        })
+        .transpose()?;
 
     let _lock = acquire_state_lock(state_path)?;
-    if state_path.exists() {
+    if std::fs::symlink_metadata(state_path).is_ok() {
         bail!("state file {} already exists", state_path.display());
     }
 
     let passphrase = secrets.prompt_new_passphrase("New state passphrase: ")?;
-    let state = match base_path {
+    let mut state = match base_path {
         Some(bp) => State::new_with_base_path(domain.clone(), bp)?,
         None => State::new(domain.clone())?,
     };
+    if let Some(admin_key) = imported_admin_key {
+        state.admin_key = admin_key;
+    }
     validate_state(&state)?;
     write_encrypted_atomic(state_path, &state, &passphrase)?;
 
+    let admin_fp = state.admin_key.fingerprint()?;
+    let admin_pub = state.admin_key.authorized_key_line()?;
     println!(
         "Initialized encrypted state at {} (domain: {domain})",
         state_path.display()
     );
+    println!("Admin SSH key: {admin_fp}");
+    println!("  Authorize on new VPSes: {}", admin_pub.trim_end());
     print_backup_reminder(state_path);
     println!(
         "Tip: Set KINVEIL_PASSPHRASE_COMMAND (e.g. via your OS keychain or password manager) for zero-prompt CLI usage."
@@ -77,7 +94,7 @@ pub(super) fn cmd_show(state_path: &Path, secrets: &mut SecretReader) -> Result<
         .format(&Rfc3339)
         .unwrap_or_else(|_| state.updated_at.to_string());
     let enabled_users = state.users.values().filter(|u| u.enabled).count();
-    let cfg = &state.settings;
+    let cfg = state.settings();
     let enabled_protocols: Vec<&str> = [
         (cfg.vless.enabled && cfg.vless.stream).then_some("vless-stream"),
         (cfg.vless.enabled && cfg.vless.packet).then_some("vless-packet"),
@@ -97,6 +114,16 @@ pub(super) fn cmd_show(state_path: &Path, secrets: &mut SecretReader) -> Result<
     println!("  Revision:            {}", state.revision);
     println!("  Updated at:          {updated_at}");
     println!("  Deploy status:       {deploy_status}");
+    let admin_key_fp = state
+        .admin_key
+        .fingerprint()
+        .unwrap_or_else(|_| "<invalid>".to_owned());
+    let rot_note = if state.admin_key.previous_private_key.is_some() {
+        " (rotation pending)"
+    } else {
+        ""
+    };
+    println!("  Admin SSH key:       {admin_key_fp}{rot_note}");
     println!(
         "  Subscription domain: {} (interval={}h, base_path=<redacted>)",
         state.subscription.domain, cfg.subscription.update_interval_hours
@@ -147,10 +174,7 @@ pub(super) fn cmd_show(state_path: &Path, secrets: &mut SecretReader) -> Result<
     let enabled_servers: Vec<_> = state.servers.iter().filter(|s| s.enabled).collect();
     let traffic_servers = enabled_servers
         .iter()
-        .filter(|s| {
-            s.effective_config(&state.settings, state.is_subscription_server(&s.id))
-                .has_traffic
-        })
+        .filter(|s| state.effective_server_config(s).has_traffic)
         .count();
     println!(
         "  Traffic accounting:  {}/{} enabled servers (retention={}d)",
@@ -160,17 +184,17 @@ pub(super) fn cmd_show(state_path: &Path, secrets: &mut SecretReader) -> Result<
     );
     if cfg.artifacts.has_overrides() {
         let mut items = Vec::new();
-        if let Some(url) = &cfg.artifacts.xray_zip_url {
-            items.push(format!("xray={url}"));
+        if let Some(pin) = &cfg.artifacts.xray_zip {
+            items.push(format!("xray={}", pin.url));
         }
-        if let Some(url) = &cfg.artifacts.geoip_url {
-            items.push(format!("geoip={url}"));
+        if let Some(pin) = &cfg.artifacts.geoip {
+            items.push(format!("geoip={}", pin.url));
         }
-        if let Some(url) = &cfg.artifacts.geosite_url {
-            items.push(format!("geosite={url}"));
+        if let Some(pin) = &cfg.artifacts.geosite {
+            items.push(format!("geosite={}", pin.url));
         }
-        if let Some(url) = &cfg.artifacts.amneziawg_url {
-            items.push(format!("amneziawg={url}"));
+        if let Some(pin) = &cfg.artifacts.amneziawg {
+            items.push(format!("amneziawg={}", pin.url));
         }
         println!("  Artifact overrides:  {}", items.join(", "));
     }
@@ -245,7 +269,7 @@ pub(super) fn cmd_backup(
     validate_state(&state)?;
     let raw = fs::read(state_path)
         .with_context(|| format!("reading encrypted state {}", state_path.display()))?;
-    write_ciphertext_atomic(&dest, &raw)?;
+    write_ciphertext_atomic_best_effort(&dest, &raw)?;
     println!(
         "Verified and wrote encrypted backup (revision={}) to {}.",
         state.revision,

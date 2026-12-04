@@ -1,7 +1,10 @@
 mod common;
 
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -15,8 +18,87 @@ fn setup_env(prefix: &str) -> (TempPrivateDir, PathBuf) {
     let tmp = TempPrivateDir::new(prefix);
     let home_dir = tmp.path.join("home");
     fs::create_dir_all(&home_dir).expect("create fake HOME");
+    #[cfg(unix)]
     fs::set_permissions(&home_dir, Permissions::from_mode(0o700)).expect("chmod HOME");
     (tmp, home_dir)
+}
+
+fn isolate_home_env(cmd: &mut Command, home_dir: &Path) {
+    cmd.env("HOME", home_dir);
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", home_dir)
+        .env("LOCALAPPDATA", home_dir);
+}
+
+fn pass_cmd_echo(pass: &str) -> String {
+    #[cfg(unix)]
+    {
+        format!("printf '%s\\n' '{pass}'")
+    }
+    #[cfg(windows)]
+    {
+        format!("echo {pass}")
+    }
+}
+
+fn pass_cmd_empty() -> &'static str {
+    #[cfg(unix)]
+    {
+        "printf '\\n'"
+    }
+    #[cfg(windows)]
+    {
+        "echo."
+    }
+}
+
+fn create_fake_editor(
+    tmp_dir: &Path,
+    recorded_path: &Path,
+    recorded_content: &Path,
+) -> (String, Vec<(&'static str, PathBuf)>) {
+    #[cfg(unix)]
+    {
+        let editor_script = tmp_dir.join("fake-editor.sh");
+        fs::write(
+            &editor_script,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s' \"$1\" > \"{}\"\ncat \"$1\" > \"{}\"\nprintf '%s' \"$KINVEIL_TEST_NEW_TOML\" > \"$1\"\n",
+                recorded_path.display(),
+                recorded_content.display(),
+            ),
+        )
+        .expect("write fake editor");
+        fs::set_permissions(&editor_script, Permissions::from_mode(0o700)).expect("chmod editor");
+        (editor_script.to_string_lossy().into_owned(), Vec::new())
+    }
+    #[cfg(windows)]
+    {
+        let editor_script = tmp_dir.join("fake-editor.ps1");
+        fs::write(
+            &editor_script,
+            "param([Parameter(Mandatory=$true)][string]$TargetPath)\n\
+             $utf8 = [System.Text.UTF8Encoding]::new($false)\n\
+             [System.IO.File]::WriteAllText($env:KINVEIL_TEST_RECORD_PATH, $TargetPath, $utf8)\n\
+             [System.IO.File]::Copy($TargetPath, $env:KINVEIL_TEST_RECORD_CONTENT, $true)\n\
+             [System.IO.File]::WriteAllText($TargetPath, $env:KINVEIL_TEST_NEW_TOML, $utf8)\n",
+        )
+        .expect("write fake editor ps1");
+        let cmd = format!(
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            editor_script.display()
+        );
+        (
+            cmd,
+            vec![
+                ("KINVEIL_TEST_RECORD_PATH", recorded_path.to_path_buf()),
+                (
+                    "KINVEIL_TEST_RECORD_CONTENT",
+                    recorded_content.to_path_buf(),
+                ),
+            ],
+        )
+    }
 }
 
 fn run_kinveil(state_path: &Path, home_dir: &Path, fd_lines: &[&str], args: &[&str]) -> Output {
@@ -24,11 +106,11 @@ fn run_kinveil(state_path: &Path, home_dir: &Path, fd_lines: &[&str], args: &[&s
     cmd.arg("--state")
         .arg(state_path)
         .args(args)
-        .env("HOME", home_dir)
         .env("KINVEIL_PASSPHRASE_FD", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    isolate_home_env(&mut cmd, home_dir);
 
     let mut child = cmd.spawn().expect("spawn kinveil binary");
     {
@@ -63,13 +145,40 @@ fn run_kinveil_with_cmd_env(
     cmd.arg("--state")
         .arg(state_path)
         .args(args)
-        .env("HOME", home_dir)
         .env_remove("KINVEIL_PASSPHRASE_FD")
         .env("KINVEIL_PASSPHRASE_COMMAND", pass_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    isolate_home_env(&mut cmd, home_dir);
     cmd.output().expect("run kinveil with passphrase command")
+}
+
+fn run_kinveil_editor(
+    state_path: &Path,
+    home_dir: &Path,
+    pass_cmd: &str,
+    editor_cmd: &str,
+    extra_envs: &[(&'static str, PathBuf)],
+    new_toml: &str,
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kinveil"));
+    cmd.args(["--state"])
+        .arg(state_path)
+        .arg("config")
+        .env_remove("VISUAL")
+        .env_remove("KINVEIL_PASSPHRASE_FD")
+        .env("KINVEIL_PASSPHRASE_COMMAND", pass_cmd)
+        .env("EDITOR", editor_cmd)
+        .env("KINVEIL_TEST_NEW_TOML", new_toml)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_home_env(&mut cmd, home_dir);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run interactive kinveil config")
 }
 
 fn user_sub_url(state: &State, user: &str) -> String {
@@ -114,6 +223,15 @@ fn cli_vault_passphrase_backups_and_config() {
     assert!(comp_out.status.success());
     assert!(String::from_utf8_lossy(&comp_out.stdout).contains("_kinveil"));
 
+    let ps_comp_out = run_kinveil_with_cmd_env(
+        &tmp.path.join("does-not-exist.enc"),
+        &home_dir,
+        "exit 99",
+        &["completions", "powershell"],
+    );
+    assert!(ps_comp_out.status.success());
+    assert!(String::from_utf8_lossy(&ps_comp_out.stdout).contains("Register-ArgumentCompleter"));
+
     // Initialize with a relative `--state state.enc` from tmp.path
     let mut init_cmd = Command::new(env!("CARGO_BIN_EXE_kinveil"));
     init_cmd
@@ -125,11 +243,11 @@ fn cli_vault_passphrase_backups_and_config() {
             "--domain",
             "sub.example.com",
         ])
-        .env("HOME", &home_dir)
         .env("KINVEIL_PASSPHRASE_FD", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    isolate_home_env(&mut init_cmd, &home_dir);
     let mut init_child = init_cmd.spawn().expect("spawn bare init");
     writeln!(init_child.stdin.take().unwrap(), "{pass1}").unwrap();
     let init_res = init_child.wait_with_output().unwrap();
@@ -139,17 +257,149 @@ fn cli_vault_passphrase_backups_and_config() {
         String::from_utf8_lossy(&init_res.stderr)
     );
     assert!(String::from_utf8_lossy(&init_res.stdout).contains("KINVEIL_PASSPHRASE_COMMAND"));
+    assert!(String::from_utf8_lossy(&init_res.stdout).contains("Admin SSH key: ssh-ed25519"));
+    assert!(String::from_utf8_lossy(&init_res.stdout).contains("Authorize on new VPSes:"));
     assert!(state_path.exists());
+
+    // admin-key show / --public-only / export / import (empty vault) / prune guard
+    let ak_show = run_kinveil_ok(&state_path, &home_dir, &[pass1], &["admin-key", "show"]);
+    assert!(ak_show.contains("Fingerprint: ssh-ed25519 SHA256:"));
+    assert!(ak_show.contains("Public key:  ssh-ed25519 "));
+    let ak_pub = run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass1],
+        &["admin-key", "show", "--public-only"],
+    );
+    assert!(ak_pub.starts_with("ssh-ed25519 ") && ak_pub.trim_end().ends_with(" kinveil-admin"));
+    let ak_pem = run_kinveil_ok(&state_path, &home_dir, &[pass1], &["admin-key", "export"]);
+    assert!(ak_pem.contains("BEGIN OPENSSH PRIVATE KEY"));
+    assert_eq!(
+        ak_pem,
+        read_encrypted_file(&state_path, pass1)
+            .unwrap()
+            .admin_key
+            .private_key
+            .as_str()
+    );
+    // Prune fails when no rotation is pending
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass1],
+            &["admin-key", "prune", "--yes"]
+        )
+        .status
+        .success()
+    );
+
+    // init --ssh-key and admin-key import (empty vault + idempotent re-import + encrypted rejection)
+    let custom_key_path = tmp.path.join("imported-admin-ed25519");
+    let (custom_priv, custom_pub) = generate_openssh_ed25519("custom-op").unwrap();
+    fs::write(&custom_key_path, custom_priv.as_str()).expect("write custom admin key");
+    let imported_state_path = tmp.path.join("imported-state.enc");
+    run_kinveil_ok(
+        &imported_state_path,
+        &home_dir,
+        &[pass1],
+        &[
+            "init",
+            "--domain",
+            "imported.example.com",
+            "--ssh-key",
+            custom_key_path.to_str().unwrap(),
+        ],
+    );
+    let imported_state = read_encrypted_file(&imported_state_path, pass1).unwrap();
+    let expected_custom_pub = custom_pub
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        imported_state.admin_key.public_key().unwrap(),
+        expected_custom_pub
+    );
+    // Re-importing the same key is a no-op
+    let idemp_import = run_kinveil_ok(
+        &imported_state_path,
+        &home_dir,
+        &[pass1],
+        &["admin-key", "import", custom_key_path.to_str().unwrap()],
+    );
+    assert!(idemp_import.contains("already matches"));
+    // Importing a new key into an empty vault succeeds without --yes and sets no previous_private_key
+    let replacement_key_path = tmp.path.join("replacement-admin-ed25519");
+    let (repl_priv, _) = generate_openssh_ed25519("repl-op").unwrap();
+    fs::write(&replacement_key_path, repl_priv.as_str()).expect("write replacement key");
+    run_kinveil_ok(
+        &imported_state_path,
+        &home_dir,
+        &[pass1],
+        &[
+            "admin-key",
+            "import",
+            replacement_key_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        read_encrypted_file(&imported_state_path, pass1)
+            .unwrap()
+            .admin_key
+            .previous_private_key
+            .is_none()
+    );
+    // Encrypted Ed25519 key is rejected by admin-key import
+    let enc_key_path = tmp.path.join("encrypted-admin-ed25519");
+    const ENCRYPTED_ED25519_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBn2DExgF
+/MYalnHJBhBh9xAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIPl0Py1PPc/BT1Ao
+mP97Ptt4/+OotqdA/hpTz4QtMPLpAAAAkOBrFgtdr8NnYwZ7iN/npvIEOdPr3NnIiGRmVa
+vmmDnRJ1GQV384SYULDiHZf6GGBMBzFZ3ZaQhldOt4QvEghI8zKAm/ZWSvDcFv2zSjO6US
+wTAPPck3KukgParmDPHI9XJfHNEaVV4EoXFQ0b32SficKh08bIibAecC5zdwyO4xLWrDoG
+UWBcFQ67dddMHi0w==
+-----END OPENSSH PRIVATE KEY-----
+";
+    fs::write(&enc_key_path, ENCRYPTED_ED25519_PEM).expect("write encrypted key");
+    assert!(
+        !run_kinveil(
+            &imported_state_path,
+            &home_dir,
+            &[pass1],
+            &["admin-key", "import", enc_key_path.to_str().unwrap()],
+        )
+        .status
+        .success()
+    );
 
     // Passphrase-source attribution on failed decrypt + failing/empty KINVEIL_PASSPHRASE_COMMAND
     let bad_fd = run_kinveil(&state_path, &home_dir, &[wrong_pass], &["show"]);
     assert!(!bad_fd.status.success());
     assert!(String::from_utf8_lossy(&bad_fd.stderr).contains("KINVEIL_PASSPHRASE_FD"));
 
+    #[cfg(windows)]
+    {
+        let mut bad_fd_num = Command::new(env!("CARGO_BIN_EXE_kinveil"));
+        bad_fd_num
+            .arg("--state")
+            .arg(&state_path)
+            .arg("show")
+            .env("KINVEIL_PASSPHRASE_FD", "3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        isolate_home_env(&mut bad_fd_num, &home_dir);
+        let out = bad_fd_num.output().expect("run kinveil with fd 3");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not supported on Windows"));
+    }
+
     let bad_cmd = run_kinveil_with_cmd_env(
         &state_path,
         &home_dir,
-        &format!("printf '%s\\n' '{wrong_pass}'"),
+        &pass_cmd_echo(wrong_pass),
         &["show"],
     );
     assert!(!bad_cmd.status.success());
@@ -160,7 +410,7 @@ fn cli_vault_passphrase_backups_and_config() {
             .success()
     );
     assert!(
-        !run_kinveil_with_cmd_env(&state_path, &home_dir, "printf '\\n'", &["show"])
+        !run_kinveil_with_cmd_env(&state_path, &home_dir, pass_cmd_empty(), &["show"])
             .status
             .success()
     );
@@ -181,7 +431,12 @@ profile_title = \"Family\"
 # Keep PPPoE MTU low
 mtu = 1320
 ";
-    fs::write(&custom_file, custom_toml).expect("write custom toml");
+    // Include UTF-8 BOM + CRLF in file to verify normalization on --file import.
+    fs::write(
+        &custom_file,
+        format!("\u{feff}{}", custom_toml.replace('\n', "\r\n")),
+    )
+    .expect("write custom toml");
     let apply_out = run_kinveil_ok(
         &state_path,
         &home_dir,
@@ -190,7 +445,7 @@ mtu = 1320
     );
     assert!(apply_out.contains("Updated configuration"));
 
-    // User mutations preserve custom TOML verbatim
+    // User mutations preserve normalized custom TOML verbatim
     run_kinveil_ok(&state_path, &home_dir, &[pass1], &["user", "add", "alice"]);
     assert_eq!(
         run_kinveil_ok(&state_path, &home_dir, &[pass1], &["config", "--print"]),
@@ -199,68 +454,49 @@ mtu = 1320
 
     let recorded_path = tmp.path.join("editor-seen-path.txt");
     let recorded_content = tmp.path.join("editor-seen-content.txt");
-    let editor_script = tmp.path.join("fake-editor.sh");
-    fs::write(
-        &editor_script,
-        format!(
-            "#!/bin/sh\nset -eu\nprintf '%s' \"$1\" > \"{}\"\ncat \"$1\" > \"{}\"\nprintf '%s' \"$KINVEIL_TEST_NEW_TOML\" > \"$1\"\n",
-            recorded_path.display(),
-            recorded_content.display(),
-        ),
-    )
-    .expect("write fake editor");
-    fs::set_permissions(&editor_script, Permissions::from_mode(0o700)).expect("chmod editor");
+    let (editor_cmd, editor_extra_envs) =
+        create_fake_editor(&tmp.path, &recorded_path, &recorded_content);
 
-    let bad_edit = Command::new(env!("CARGO_BIN_EXE_kinveil"))
-        .args(["--state"])
-        .arg(&state_path)
-        .arg("config")
-        .env("HOME", &home_dir)
-        .env_remove("VISUAL")
-        .env_remove("KINVEIL_PASSPHRASE_FD")
-        .env(
-            "KINVEIL_PASSPHRASE_COMMAND",
-            format!("printf '%s\\n' '{pass1}'"),
-        )
-        .env("EDITOR", &editor_script)
-        .env("KINVEIL_TEST_NEW_TOML", "unknown_key_not_allowed = true\n")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run invalid interactive kinveil config");
+    let pass1_cmd = pass_cmd_echo(pass1);
+    let bad_edit = run_kinveil_editor(
+        &state_path,
+        &home_dir,
+        &pass1_cmd,
+        &editor_cmd,
+        &editor_extra_envs,
+        "unknown_key_not_allowed = true\n",
+    );
     assert!(!bad_edit.status.success());
     let seen_path = fs::read_to_string(&recorded_path).expect("read seen path");
     #[cfg(target_os = "linux")]
     assert!(seen_path.starts_with("/dev/shm/"), "got {seen_path}");
+    #[cfg(not(target_os = "linux"))]
+    assert!(seen_path.ends_with("config.toml"), "got {seen_path}");
     let seen_content = fs::read_to_string(&recorded_content).expect("read seen content");
     assert_eq!(seen_content, custom_toml);
     assert!(!seen_content.contains("private_key"));
     assert_eq!(
-        read_encrypted_file(&state_path, pass1).unwrap().config_toml,
+        read_encrypted_file(&state_path, pass1)
+            .unwrap()
+            .config_toml(),
         custom_toml
     );
 
-    let updated_toml = "# Edited in RAM\n[firewall.xray]\nblock_bittorrent = false\n";
-    let good_edit = Command::new(env!("CARGO_BIN_EXE_kinveil"))
-        .args(["--state"])
-        .arg(&state_path)
-        .arg("config")
-        .env("HOME", &home_dir)
-        .env_remove("VISUAL")
-        .env_remove("KINVEIL_PASSPHRASE_FD")
-        .env(
-            "KINVEIL_PASSPHRASE_COMMAND",
-            format!("printf '%s\\n' '{pass1}'"),
-        )
-        .env("EDITOR", &editor_script)
-        .env("KINVEIL_TEST_NEW_TOML", updated_toml)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run valid interactive kinveil config");
-    assert!(good_edit.status.success());
+    let updated_toml = "# Edited safely\n[firewall.xray]\nblock_bittorrent = false\n";
+    let good_edit = run_kinveil_editor(
+        &state_path,
+        &home_dir,
+        &pass1_cmd,
+        &editor_cmd,
+        &editor_extra_envs,
+        updated_toml,
+    );
+    assert!(
+        good_edit.status.success(),
+        "valid interactive edit failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&good_edit.stdout),
+        String::from_utf8_lossy(&good_edit.stderr)
+    );
 
     assert!(
         !run_kinveil(&state_path, &home_dir, &[pass1], &["config", "--reset"])
@@ -275,7 +511,9 @@ mtu = 1320
     );
     assert!(reset_out.contains("Reset configuration to defaults"));
     assert_eq!(
-        read_encrypted_file(&state_path, pass1).unwrap().config_toml,
+        read_encrypted_file(&state_path, pass1)
+            .unwrap()
+            .config_toml(),
         DEFAULT_CONFIG_TOML
     );
 
@@ -287,6 +525,7 @@ mtu = 1320
         &[pass1],
         &["backup", manual_backup.to_str().unwrap()],
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&manual_backup).unwrap().permissions().mode() & 0o777,
         0o600
@@ -305,6 +544,7 @@ mtu = 1320
     );
 
     let backups_dir = tmp.path.join("backups");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&backups_dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -313,6 +553,7 @@ mtu = 1320
         .unwrap()
         .filter_map(|e| {
             let e = e.ok()?;
+            #[cfg(unix)]
             assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o600);
             let name = e.file_name().into_string().ok()?;
             name.strip_prefix("state.")?
@@ -385,6 +626,7 @@ fn cli_fleet_servers_and_subscriptions() {
 
     let ssh_dir = home_dir.join(".ssh");
     fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    #[cfg(unix)]
     fs::set_permissions(&ssh_dir, Permissions::from_mode(0o700)).expect("chmod .ssh");
     let (_, host_pub_1) = generate_openssh_ed25519("host1").unwrap();
     let (_, host_pub_2) = generate_openssh_ed25519("host2").unwrap();
@@ -395,6 +637,7 @@ fn cli_fleet_servers_and_subscriptions() {
         format!("198.51.100.10 {}\n", host_pub_1.trim()),
     )
     .unwrap();
+    #[cfg(unix)]
     fs::set_permissions(ssh_dir.join("known_hosts"), Permissions::from_mode(0o600)).unwrap();
 
     run_kinveil_ok(
@@ -470,16 +713,24 @@ fn cli_fleet_servers_and_subscriptions() {
         )
         .contains("Saved Cloudflare DNS config")
     );
+    let cf_token_2 = "cf-secret-token-rotated";
     run_kinveil_ok(
         &state_path,
         &home_dir,
-        &[pass],
-        &["subscription", "cloudflare", "update", "--ttl", "300"],
+        &[pass, cf_token_2],
+        &[
+            "subscription",
+            "cloudflare",
+            "update",
+            "--ttl",
+            "300",
+            "--rotate-token",
+        ],
     );
     let after_cf = read_encrypted_file(&state_path, pass).unwrap();
     let cf = after_cf.subscription.cloudflare.as_ref().unwrap();
     assert_eq!(cf.ttl, 300);
-    assert_eq!(cf.api_token.as_str(), cf_token);
+    assert_eq!(cf.api_token.as_str(), cf_token_2);
 
     // SSH option injection rejected
     assert!(
@@ -553,8 +804,6 @@ fn cli_fleet_servers_and_subscriptions() {
             "hysteria2,amneziawg",
             "--hysteria2-port",
             "10444",
-            "--ssh-key",
-            "/home/ops/.ssh/id_kinveil",
             "--note",
             "Primary node",
         ],
@@ -650,7 +899,7 @@ fn cli_fleet_servers_and_subscriptions() {
         .success()
     );
 
-    // traffic CLI pre-SSH validation errors and --no-traffic / --clear-traffic toggles
+    // traffic CLI pre-SSH validation errors and --no-traffic toggle
     let bad_date = run_kinveil(
         &state_path,
         &home_dir,
@@ -714,13 +963,11 @@ fn cli_fleet_servers_and_subscriptions() {
             "vless,hysteria2,amneziawg,ssh-forwarding",
             "--vless-port",
             "10443",
-            "--clear-ssh-key",
         ],
     );
     let de_after_proto = read_encrypted_file(&state_path, pass).unwrap();
     let de_srv_proto = de_after_proto.server("de-germany").unwrap();
-    assert_eq!(de_srv_proto.admin_ssh.identity_file, None);
-    let de_eff = de_srv_proto.effective_config(&de_after_proto.settings, true);
+    let de_eff = de_after_proto.effective_server_config(de_srv_proto);
     assert!(
         de_eff.has_ssh_forwarding,
         "explicit --protocols override must enable ssh-forwarding even when config default is false"
@@ -825,9 +1072,7 @@ fn cli_fleet_servers_and_subscriptions() {
     assert_eq!(s2_vl.target, None);
     assert_eq!(s2_vl.xhttp_host, None);
     assert_eq!(
-        s2_srv
-            .effective_config(&s2_reset.settings, false)
-            .vless_target,
+        s2_reset.effective_server_config(s2_srv).vless_target,
         Some(("www.microsoft.com:443".to_owned(), ValueSource::Derived))
     );
 
@@ -862,12 +1107,60 @@ fn cli_fleet_servers_and_subscriptions() {
             "moved",
         ],
     );
+    // --ssh-host override and --clear-ssh-host
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "update",
+            "s2",
+            "--ssh-host",
+            "bastion.example.com",
+            "--ssh-host-key",
+            &host_pub_2_new,
+        ],
+    );
+    assert_eq!(
+        read_encrypted_file(&state_path, pass)
+            .unwrap()
+            .server("s2")
+            .unwrap()
+            .ssh
+            .host
+            .as_deref(),
+        Some("bastion.example.com")
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "update",
+            "s2",
+            "--clear-ssh-host",
+            "--ssh-host-key",
+            &host_pub_2_new,
+        ],
+    );
+    assert_eq!(
+        read_encrypted_file(&state_path, pass)
+            .unwrap()
+            .server("s2")
+            .unwrap()
+            .ssh
+            .host,
+        None
+    );
+
     let s2_upd = read_encrypted_file(&state_path, pass).unwrap();
     let s2_u = s2_upd.server("s2").unwrap();
     assert_eq!(s2_u.public_ipv4.to_string(), "198.51.100.55");
     assert_eq!(s2_u.public_ipv6, None);
-    assert_eq!(s2_u.admin_ssh.port.get(), 2220);
-    assert_eq!(s2_u.admin_ssh.user, "ops");
+    assert_eq!(s2_u.ssh.port.get(), 2220);
+    assert_eq!(s2_u.ssh.user, "ops");
     assert_eq!(s2_u.note.as_deref(), Some("moved"));
     assert_eq!(s2_u.vpn.as_ref().unwrap().vless.port, None);
     assert_eq!(s2_u.vpn.as_ref().unwrap().vless.sni, None);
@@ -1027,8 +1320,24 @@ fn cli_fleet_servers_and_subscriptions() {
             .contains("users=1, servers=3, deploy=ready")
     );
     let dry_all = run_kinveil_ok(&state_path, &home_dir, &[pass], &["deploy", "--dry-run"]);
+    assert!(dry_all.contains("Admin SSH auth: vault key ("));
     assert!(dry_all.contains("[DEPLOY] de-germany (DE Germany, 198.51.100.10)"));
     assert!(dry_all.contains("[DNS] Cloudflare sync sub2.example.com -> A=198.51.100.10"));
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &[
+                "deploy",
+                "--dry-run",
+                "--ssh-key",
+                tmp.path.join("no-such-key").to_str().unwrap(),
+            ],
+        )
+        .status
+        .success()
+    );
     assert!(
         run_kinveil_ok(
             &state_path,
@@ -1052,6 +1361,177 @@ fn cli_fleet_servers_and_subscriptions() {
             .cloudflare
             .is_none()
     );
+
+    // admin-key rotate / double-rotation guard / import / prune lifecycle with active servers
+    let key_before_rot = read_encrypted_file(&state_path, pass)
+        .unwrap()
+        .admin_key
+        .public_key()
+        .unwrap();
+    assert!(
+        !run_kinveil(&state_path, &home_dir, &[pass], &["admin-key", "rotate"])
+            .status
+            .success()
+    );
+    let ak_rot_out = run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["admin-key", "rotate", "--yes"],
+    );
+    assert!(ak_rot_out.contains("Rotated admin SSH key"));
+    let after_ak_rot = read_encrypted_file(&state_path, pass).unwrap();
+    assert_ne!(after_ak_rot.admin_key.public_key().unwrap(), key_before_rot);
+    assert_eq!(
+        after_ak_rot
+            .admin_key
+            .previous_public_key()
+            .unwrap()
+            .as_deref(),
+        Some(key_before_rot.as_str())
+    );
+    let ak_show_pending = run_kinveil_ok(&state_path, &home_dir, &[pass], &["admin-key", "show"]);
+    assert!(ak_show_pending.contains("rotation pending"));
+    // Double-rotation and import while previous key is pending must be refused
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &["admin-key", "rotate", "--yes"],
+        )
+        .status
+        .success()
+    );
+    let extra_admin_key_path = tmp.path.join("extra-admin-ed25519");
+    let (extra_priv, _) = generate_openssh_ed25519("extra-op").unwrap();
+    fs::write(&extra_admin_key_path, extra_priv.as_str()).unwrap();
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &[
+                "admin-key",
+                "import",
+                "--yes",
+                extra_admin_key_path.to_str().unwrap(),
+            ],
+        )
+        .status
+        .success()
+    );
+    // Prune requires --yes non-interactively
+    assert!(
+        !run_kinveil(&state_path, &home_dir, &[pass], &["admin-key", "prune"])
+            .status
+            .success()
+    );
+    let ak_prune_out = run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["admin-key", "prune", "--yes"],
+    );
+    assert!(ak_prune_out.contains("Pruned previous admin SSH key"));
+    assert!(
+        read_encrypted_file(&state_path, pass)
+            .unwrap()
+            .admin_key
+            .previous_private_key
+            .is_none()
+    );
+    // admin-key import on active fleet requires --yes and saves previous key for transition
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &[
+                "admin-key",
+                "import",
+                extra_admin_key_path.to_str().unwrap()
+            ],
+        )
+        .status
+        .success()
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "admin-key",
+            "import",
+            "--yes",
+            extra_admin_key_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        read_encrypted_file(&state_path, pass)
+            .unwrap()
+            .admin_key
+            .previous_private_key
+            .is_some()
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["admin-key", "prune", "--yes"],
+    );
+
+    // Dropping the vpn role requires --yes and clears server.vpn
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &["server", "update", "s3", "--roles", "subscription"],
+        )
+        .status
+        .success()
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["server", "update", "s3", "--roles", "subscription", "--yes"],
+    );
+    assert!(
+        read_encrypted_file(&state_path, pass)
+            .unwrap()
+            .server("s3")
+            .unwrap()
+            .vpn
+            .is_none()
+    );
+    // Disable s3 (now service-less once subscription moves back) before restoring subscription role to de-germany
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["server", "disable", "s3"],
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "update",
+            "de-germany",
+            "--roles",
+            "vpn,subscription",
+        ],
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["server", "update", "s3", "--roles", "vpn"],
+    );
+    run_kinveil_ok(&state_path, &home_dir, &[pass], &["server", "enable", "s3"]);
 
     // Multi-server disable / enable / remove (--yes required non-interactively)
     run_kinveil_ok(
@@ -1112,6 +1592,42 @@ fn cli_users_rotation_sharing_and_export() {
     assert!(String::from_utf8_lossy(&early_share.stderr).contains("not yet deploy-ready"));
 
     let (_, host_pub) = generate_openssh_ed25519("s1-host").unwrap();
+    // Explicit --roles vpn on first server must NOT auto-assign subscription role.
+    let explicit_vpn_state = tmp.path.join("explicit-vpn.enc");
+    run_kinveil_ok(
+        &explicit_vpn_state,
+        &home_dir,
+        &[pass],
+        &["init", "--domain", "sub.example.com"],
+    );
+    run_kinveil_ok(
+        &explicit_vpn_state,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "add",
+            "203.0.113.10",
+            "--id",
+            "s1",
+            "--label",
+            "Edge One",
+            "--roles",
+            "vpn",
+            "--vless-sni",
+            "www.microsoft.com",
+            "--ssh-host-key",
+            &host_pub,
+        ],
+    );
+    assert_eq!(
+        read_encrypted_file(&explicit_vpn_state, pass)
+            .unwrap()
+            .subscription
+            .server_id,
+        None
+    );
+
     run_kinveil_ok(
         &state_path,
         &home_dir,
@@ -1190,6 +1706,7 @@ fn cli_users_rotation_sharing_and_export() {
     );
 
     let show_out = run_kinveil_ok(&state_path, &home_dir, &[pass], &["show"]);
+    assert!(show_out.contains("Admin SSH key:       ssh-ed25519 SHA256:"));
     assert!(show_out.contains("Settings defaults:"));
     assert!(show_out.contains("Deploy status:       ready"));
     assert!(show_out.contains("Firewall (all):"));
@@ -1279,7 +1796,8 @@ fn cli_users_rotation_sharing_and_export() {
             &["user", "export", "alice", "--format", "amneziawg"],
         )
     );
-    assert_eq!(url_1, user_sub_url(&after_vl, "alice"));
+    let after_all = read_encrypted_file(&state_path, pass).unwrap();
+    assert_eq!(url_1, user_sub_url(&after_all, "alice"));
 
     let rot_url = run_kinveil_ok(
         &state_path,
@@ -1304,6 +1822,17 @@ fn cli_users_rotation_sharing_and_export() {
     assert!(urls.contains("#Edge%20One%20SSH"));
 
     let render_dir = tmp.path.join("debug-render");
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &["debug", "render", render_dir.to_str().unwrap()],
+        )
+        .status
+        .success()
+    );
     run_kinveil_ok(
         &state_path,
         &home_dir,
@@ -1314,6 +1843,22 @@ fn cli_users_rotation_sharing_and_export() {
             render_dir.to_str().unwrap(),
             "--allow-non-tmpfs",
         ],
+    );
+    // Refuses to overwrite an existing directory
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &[
+                "debug",
+                "render",
+                render_dir.to_str().unwrap(),
+                "--allow-non-tmpfs",
+            ],
+        )
+        .status
+        .success()
     );
     assert!(
         render_dir

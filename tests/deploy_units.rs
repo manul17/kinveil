@@ -4,20 +4,23 @@ use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::num::NonZeroU16;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 use common::TempPrivateDir;
 use kinveil::crypto::{generate_openssh_ed25519, sha256_hex};
 use kinveil::deploy::artifacts::{
-    AWG_VERSION, PrebuiltAwgSource, XrayArtifacts, default_awg_cache_pair, default_xray_cache_pair,
-    default_xray_geodata_cache_pairs, ensure_awg_bytes_inner, ensure_xray_artifacts_with_geodata,
+    AWG_COMMIT_SHA1, AWG_PREBUILT_SHA256, AWG_VERSION, PrebuiltAwgSource, XRAY_BIN_SHA256,
+    XRAY_GEOIP_SHA256, XRAY_GEOSITE_SHA256, XRAY_VERSION, XRAY_ZIP_SHA256, XrayArtifacts,
+    default_awg_cache_pair, default_xray_cache_pair, default_xray_geodata_cache_pairs,
+    ensure_awg_bytes_inner, ensure_xray_artifacts_with_geodata,
 };
+use kinveil::deploy::cloudflare::sync_subscription_dns_with_base;
 use kinveil::deploy::lists::{
     extract_geoip_country_cidrs, parse_domain_list_text, parse_ip_list_text,
     resolve_firewall_lists_inner,
 };
-use kinveil::deploy::ssh::{build_ssh_args, lookup_known_hosts_key};
+use kinveil::deploy::ssh::{build_interactive_ssh_args, build_ssh_args, lookup_known_hosts_key};
 use kinveil::deploy::traffic::{
     ProtoBytes, ServerTrafficStatus, build_traffic_probe_script, parse_traffic_probe_output,
     parse_utc_date,
@@ -27,7 +30,8 @@ use kinveil::deploy::verify::{
     resolve_pinned_https_uri,
 };
 use kinveil::state::{
-    AdminSsh, FirewallAutoUpdateSettings, FirewallSettings, FirewallXraySettings, VpnProtocol,
+    CloudflareConfig, FirewallSettings, FirewallXraySettings, SecretString, Server, ServerSsh,
+    SubscriptionConfig, VpnProtocol, now_utc_seconds,
 };
 
 fn ensure_xray_test(
@@ -45,6 +49,7 @@ fn ensure_xray_test(
         true,
         need_geodata,
         need_geodata,
+        false,
     )
 }
 
@@ -111,6 +116,7 @@ fn custom_awg_caches_isolated_from_default_and_checks_sha256() {
             custom_cache: true,
             allow_fallback_to_go_build: false,
         }),
+        false,
     )
     .expect_err("wrong sha256 must fail");
     bad_handle.join().expect("join server");
@@ -130,6 +136,7 @@ fn custom_awg_caches_isolated_from_default_and_checks_sha256() {
             custom_cache: true,
             allow_fallback_to_go_build: false,
         }),
+        false,
     )
     .expect("verified custom download succeeds");
     handle.join().expect("join server");
@@ -146,6 +153,7 @@ fn custom_awg_caches_isolated_from_default_and_checks_sha256() {
             custom_cache: true,
             allow_fallback_to_go_build: false,
         }),
+        false,
     )
     .expect("custom cache hit succeeds offline");
     assert_eq!(cached_bytes, elf_payload);
@@ -164,9 +172,10 @@ fn custom_awg_caches_isolated_from_default_and_checks_sha256() {
             custom_cache: true,
             allow_fallback_to_go_build: false,
         }),
+        false,
     )
     .expect_err("different SHA must miss cache and fail on unreachable URL");
-    assert!(err.to_string().contains("failed to download"), "{err}");
+    assert!(err.to_string().contains("failed downloading"), "{err}");
 }
 
 #[test]
@@ -204,7 +213,7 @@ fn custom_xray_zip_verifies_sha256_extracts_elf_and_caches_isolated() {
         false,
     )
     .expect_err("different custom zip SHA must not hit previous custom cache");
-    assert!(err.to_string().contains("failed to download"), "{err}");
+    assert!(err.to_string().contains("failed downloading"), "{err}");
 }
 
 #[test]
@@ -262,6 +271,7 @@ fn download_verified_awg_rejects_non_elf_even_with_matching_sha256() {
             custom_cache: false,
             allow_fallback_to_go_build: true,
         }),
+        false,
     )
     .expect_err("non-ELF bytes must fail even with matching sha256");
     handle.join().expect("join server");
@@ -279,16 +289,26 @@ fn custom_binary_rejects_wrong_arch_elf_and_non_elf() {
         b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00arm64",
     )
     .unwrap();
-    let arm_err =
-        ensure_awg_bytes_inner(&cache.path, &[], Some(arm64_path.to_str().unwrap()), None)
-            .expect_err("aarch64 ELF must fail");
+    let arm_err = ensure_awg_bytes_inner(
+        &cache.path,
+        &[],
+        Some(arm64_path.to_str().unwrap()),
+        None,
+        false,
+    )
+    .expect_err("aarch64 ELF must fail");
     assert!(arm_err.to_string().contains("x86_64"), "{arm_err}");
 
     let macho_path = cache.path.join("awg-macos");
     fs::write(&macho_path, b"\xcf\xfa\xed\xfe\x00\x00").unwrap();
-    let mac_err =
-        ensure_awg_bytes_inner(&cache.path, &[], Some(macho_path.to_str().unwrap()), None)
-            .expect_err("Mach-O must fail");
+    let mac_err = ensure_awg_bytes_inner(
+        &cache.path,
+        &[],
+        Some(macho_path.to_str().unwrap()),
+        None,
+        false,
+    )
+    .expect_err("Mach-O must fail");
     assert!(mac_err.to_string().contains("not a valid ELF"), "{mac_err}");
 }
 
@@ -321,9 +341,10 @@ fn bundled_artifacts_hit_offline_and_ignore_tampered_files() {
             custom_cache: false,
             allow_fallback_to_go_build: false,
         }),
+        false,
     )
     .expect_err("tampered bundled artifact must be ignored");
-    assert!(err.to_string().contains("failed to download"), "{err}");
+    assert!(err.to_string().contains("failed downloading"), "{err}");
 
     let (got_bytes, got_sha) = ensure_awg_bytes_inner(
         &cache_dir,
@@ -335,6 +356,7 @@ fn bundled_artifacts_hit_offline_and_ignore_tampered_files() {
             custom_cache: false,
             allow_fallback_to_go_build: false,
         }),
+        false,
     )
     .expect("valid bundled artifact should succeed offline");
     assert_eq!(got_bytes, elf_payload);
@@ -342,38 +364,103 @@ fn bundled_artifacts_hit_offline_and_ignore_tampered_files() {
 }
 
 #[test]
-fn build_ssh_args_handles_optional_identity_file() {
+fn build_ssh_args_and_interactive_args_pin_identity_and_host_keys() {
     let kh = Path::new("/tmp/test-kh");
-    let base = AdminSsh {
-        host: "203.0.113.10".to_owned(),
+    let key1 = PathBuf::from("/tmp/test-id-ed25519");
+    let key2 = PathBuf::from("/tmp/test-id-ed25519-prev");
+    let base = ServerSsh {
+        host: None,
         port: NonZeroU16::new(2222).unwrap(),
         user: "ops".to_owned(),
-        identity_file: None,
         host_public_key: "ssh-ed25519 AAAA".to_owned(),
     };
 
-    let plain_args = build_ssh_args(&base, kh, "echo ok");
-    assert!(
-        !plain_args
-            .iter()
-            .any(|a| a == "-i" || a == "IdentitiesOnly=yes")
-    );
-    let sep_idx = plain_args.iter().position(|a| a == "--").unwrap();
-    assert_eq!(plain_args[sep_idx + 1], "ops@203.0.113.10");
-    assert_eq!(plain_args[sep_idx + 2], "echo ok");
+    let args = build_ssh_args(
+        &base,
+        "203.0.113.10",
+        kh,
+        &[key1.clone(), key2.clone()],
+        "echo ok",
+    )
+    .unwrap();
+    let sargs: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(sargs.iter().any(|a| a == "-T"));
+    assert!(sargs.iter().any(|a| a == "BatchMode=yes"));
+    assert!(sargs.windows(2).any(|w| w == ["-F", "none"]));
+    assert!(sargs.iter().any(|a| a == "ControlMaster=no"));
+    assert!(sargs.iter().any(|a| a == "ControlPath=none"));
+    #[cfg(windows)]
+    assert!(sargs.iter().any(|a| a == "GlobalKnownHostsFile=none"));
+    #[cfg(not(windows))]
+    assert!(sargs.iter().any(|a| a == "GlobalKnownHostsFile=/dev/null"));
+    let sep_idx = sargs.iter().position(|a| a == "--").unwrap();
+    let i_positions: Vec<usize> = sargs[..sep_idx]
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| (a == "-i").then_some(idx))
+        .collect();
+    assert_eq!(i_positions.len(), 2);
+    assert_eq!(sargs[i_positions[0] + 1], "/tmp/test-id-ed25519");
+    assert_eq!(sargs[i_positions[1] + 1], "/tmp/test-id-ed25519-prev");
+    assert!(sargs[..sep_idx].iter().any(|a| a == "IdentitiesOnly=yes"));
+    assert_eq!(sargs[sep_idx + 1], "ops@203.0.113.10");
+    assert_eq!(sargs[sep_idx + 2], "echo ok");
 
-    let mut with_key = base;
-    with_key.identity_file = Some("/home/ops/.ssh/kinveil_ed25519".to_owned());
-    let key_args = build_ssh_args(&with_key, kh, "echo ok");
-    let sep_idx_key = key_args.iter().position(|a| a == "--").unwrap();
-    let i_idx = key_args.iter().position(|a| a == "-i").unwrap();
-    assert!(i_idx < sep_idx_key);
-    assert_eq!(key_args[i_idx + 1], "/home/ops/.ssh/kinveil_ed25519");
+    // Known-hosts paths containing spaces must be quoted; quotes inside the path are rejected.
+    let spaced_kh = Path::new(r"C:\Users\Jane Doe\AppData\Local\Temp\kinveil-kh.txt");
+    let spaced_args = build_ssh_args(
+        &base,
+        "203.0.113.10",
+        spaced_kh,
+        std::slice::from_ref(&key1),
+        "echo ok",
+    )
+    .unwrap();
+    assert!(spaced_args.iter().any(|a| {
+        a.to_string_lossy()
+            == r#"UserKnownHostsFile="C:\Users\Jane Doe\AppData\Local\Temp\kinveil-kh.txt""#
+    }));
     assert!(
-        key_args[..sep_idx_key]
-            .iter()
-            .any(|a| a == "IdentitiesOnly=yes")
+        build_ssh_args(
+            &base,
+            "203.0.113.10",
+            Path::new("/tmp/bad\"kh"),
+            std::slice::from_ref(&key1),
+            "echo ok",
+        )
+        .is_err()
     );
+
+    // Interactive SSH args omit -T and BatchMode=yes, keeping pinned host + multi-identity options.
+    let shell_args =
+        build_interactive_ssh_args(&base, "203.0.113.10", kh, &[key1.clone(), key2], &[]).unwrap();
+    assert!(!shell_args.iter().any(|a| a == "-T" || a == "BatchMode=yes"));
+    assert!(
+        shell_args
+            .windows(2)
+            .any(|w| w[0] == "-F" && w[1] == "none")
+    );
+    let shell_sep = shell_args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(shell_args[shell_sep + 1], "ops@203.0.113.10");
+    assert_eq!(shell_args.len(), shell_sep + 2);
+
+    let cmd_args = build_interactive_ssh_args(
+        &base,
+        "203.0.113.10",
+        kh,
+        std::slice::from_ref(&key1),
+        &["journalctl".to_owned(), "-n".to_owned(), "20".to_owned()],
+    )
+    .unwrap();
+    let cmd_sep = cmd_args.iter().position(|a| a == "--").unwrap();
+    let cmd_tail: Vec<String> = cmd_args[cmd_sep + 1..]
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cmd_tail, vec!["ops@203.0.113.10", "journalctl", "-n", "20"]);
 }
 
 #[test]
@@ -453,7 +540,7 @@ fn ssh_probe_script_and_output_parsing() {
     assert!(v4_ports.contains(&(2222, "ssh-fwd")));
     assert!(v4_ports.contains(&(443, "https")));
 
-    let eff = state.servers[0].effective_config(&state.settings, false);
+    let eff = state.effective_server_config(&state.servers[0]);
     let hyst_port = eff.hysteria2_port;
     let awg_port = eff.amneziawg_port;
     let script = build_ssh_probe_script(&state, &state.servers[0]);
@@ -663,6 +750,12 @@ fn geoip_protobuf_extraction_and_remote_firewall_lists() {
     let extracted =
         extract_geoip_country_cidrs(&geoip_dat, &["de".to_owned(), "fr".to_owned()]).unwrap();
     assert_eq!(extracted.len(), 1);
+
+    // Malformed /0 catch-all prefix inside geoip.dat must be rejected.
+    let mut bad_zero_geoip = Vec::new();
+    let zero_entry = pb_geoip_entry("DE", &[(&[0, 0, 0, 0], 0)], false);
+    pb_len_field(1, &zero_entry, &mut bad_zero_geoip);
+    assert!(extract_geoip_country_cidrs(&bad_zero_geoip, &["de".to_owned()]).is_err());
     assert_eq!(
         extracted["de"].0,
         vec!["192.0.2.0/24".parse::<ipnet::Ipv4Net>().unwrap()]
@@ -689,11 +782,8 @@ fn geoip_protobuf_extraction_and_remote_firewall_lists() {
     let fw = FirewallSettings {
         block_countries: vec!["DE".to_owned(), "jp".to_owned()],
         block_ip_lists: vec![ip_list_url],
-        auto_update: FirewallAutoUpdateSettings {
-            ipv4_country_url: jp_v4_url,
-            ipv6_country_url: jp_v6_url,
-            ..Default::default()
-        },
+        ipv4_country_url: jp_v4_url,
+        ipv6_country_url: jp_v6_url,
         xray: FirewallXraySettings {
             block_domain_lists: vec![dom_list_url],
             ..Default::default()
@@ -748,6 +838,8 @@ fn geoip_protobuf_extraction_and_remote_firewall_lists() {
     assert_eq!(resolved.missing_geoip_countries, vec!["jp".to_owned()]);
 
     assert!(parse_ip_list_text("<html>not cidr</html>", "test").is_err());
+    assert!(parse_ip_list_text("0.0.0.0/0\n", "test").is_err());
+    assert!(parse_ip_list_text("::/0\n", "test").is_err());
     assert!(parse_domain_list_text("bad host!", "test").is_err());
     let (bad_url, bad_h) = spawn_mock_http_server("/bad.txt", b"<html>404</html>".to_vec());
     let bad_fw = FirewallSettings {
@@ -775,6 +867,7 @@ fn standalone_geodata_overrides_work_without_xray_binary() {
         false,
         true,
         false,
+        false,
     )
     .expect("standalone geoip fetch succeeds without xray binary");
     geoip_h.join().unwrap();
@@ -792,7 +885,171 @@ fn standalone_geodata_overrides_work_without_xray_binary() {
         false,
         true,
         false,
+        false,
     )
     .expect("standalone geoip hits disk cache offline");
     assert_eq!(cached.geoip_bytes, custom_geoip);
+}
+
+fn spawn_mock_cf_server(
+    responses: Vec<(&'static str, &'static str)>,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock CF server");
+    let addr = listener.local_addr().expect("mock CF local_addr");
+    let handle = thread::spawn(move || {
+        let mut seen = Vec::with_capacity(responses.len());
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept CF request");
+            let mut buf = Vec::with_capacity(1024);
+            let mut chunk = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16384 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let req_line = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            seen.push(req_line);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write CF resp");
+            stream.flush().expect("flush CF resp");
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.read(&mut chunk);
+        }
+        seen
+    });
+    (format!("http://{addr}/client/v4"), handle)
+}
+
+#[test]
+fn cloudflare_dns_sync_handles_create_noop_patch_dedup_delete_and_errors() {
+    let (_, host_pub) = generate_openssh_ed25519("cf-host").unwrap();
+    let sub = SubscriptionConfig {
+        domain: "sub.example.com".to_owned(),
+        base_path: SecretString::new("/secret-base-path/"),
+        server_id: Some("s1".to_owned()),
+        cloudflare: Some(CloudflareConfig {
+            zone_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            api_token: SecretString::new("cf-test-token"),
+            ttl: 120,
+        }),
+    };
+    let srv_v4_only = Server {
+        id: "s1".to_owned(),
+        label: "Edge".to_owned(),
+        enabled: true,
+        created_at: now_utc_seconds(),
+        note: None,
+        public_ipv4: Ipv4Addr::new(198, 51, 100, 10),
+        public_ipv6: None,
+        ssh: ServerSsh {
+            host: None,
+            port: NonZeroU16::new(22).unwrap(),
+            user: "root".to_owned(),
+            host_public_key: host_pub,
+        },
+        vpn: None,
+    };
+
+    // 1. Create A when missing (no AAAA)
+    let (base1, h1) = spawn_mock_cf_server(vec![
+        ("200 OK", r#"{"success":true,"errors":[],"result":[]}"#),
+        (
+            "200 OK",
+            r#"{"success":true,"errors":[],"result":{"id":"rec-a1"}}"#,
+        ),
+    ]);
+    let (sum1, chg1) = sync_subscription_dns_with_base(&sub, &srv_v4_only, &base1, false).unwrap();
+    let reqs1 = h1.join().unwrap();
+    assert!(chg1);
+    assert!(sum1.contains("A: created -> 198.51.100.10"), "{sum1}");
+    assert!(sum1.contains("AAAA: absent (ok)"), "{sum1}");
+    assert!(reqs1[0].starts_with(
+        "GET /client/v4/zones/0123456789abcdef0123456789abcdef/dns_records?name=sub.example.com"
+    ));
+    assert!(
+        reqs1[1].starts_with("POST /client/v4/zones/0123456789abcdef0123456789abcdef/dns_records ")
+    );
+
+    // 2. No-op when A already matches exact IP, ttl, proxied=false
+    let (base2, h2) = spawn_mock_cf_server(vec![(
+        "200 OK",
+        r#"{"success":true,"errors":[],"result":[{"id":"rec-a1","type":"A","content":"198.51.100.10","proxied":false,"ttl":120}]}"#,
+    )]);
+    let (sum2, chg2) = sync_subscription_dns_with_base(&sub, &srv_v4_only, &base2, false).unwrap();
+    h2.join().unwrap();
+    assert!(!chg2);
+    assert!(sum2.contains("A: unchanged (198.51.100.10)"), "{sum2}");
+
+    // 3. Patch stale A + delete duplicate A + delete stale AAAA when server has no IPv6
+    let (base3, h3) = spawn_mock_cf_server(vec![
+        (
+            "200 OK",
+            r#"{"success":true,"errors":[],"result":[
+                {"id":"rec-a1","type":"A","content":"198.51.100.99","proxied":true,"ttl":120},
+                {"id":"rec-a2","type":"A","content":"198.51.100.10","proxied":false,"ttl":120},
+                {"id":"rec-aaaa1","type":"AAAA","content":"2001:db8::99","proxied":false,"ttl":120}
+            ]}"#,
+        ),
+        ("200 OK", r#"{"success":true,"errors":[],"result":{}}"#),
+        ("200 OK", r#"{"success":true,"errors":[],"result":{}}"#),
+        ("200 OK", r#"{"success":true,"errors":[],"result":{}}"#),
+    ]);
+    let (sum3, chg3) = sync_subscription_dns_with_base(&sub, &srv_v4_only, &base3, false).unwrap();
+    let reqs3 = h3.join().unwrap();
+    assert!(chg3);
+    assert!(
+        sum3.contains("A: updated -> 198.51.100.10 (removed 1 duplicate(s))"),
+        "{sum3}"
+    );
+    assert!(sum3.contains("AAAA: deleted"), "{sum3}");
+    assert!(reqs3[1].starts_with(
+        "PATCH /client/v4/zones/0123456789abcdef0123456789abcdef/dns_records/rec-a1 "
+    ));
+    assert!(reqs3[2].starts_with(
+        "DELETE /client/v4/zones/0123456789abcdef0123456789abcdef/dns_records/rec-a2 "
+    ));
+    assert!(reqs3[3].starts_with(
+        "DELETE /client/v4/zones/0123456789abcdef0123456789abcdef/dns_records/rec-aaaa1 "
+    ));
+
+    // 4. Cloudflare API error envelope fails with formatted code + message
+    let (base4, h4) = spawn_mock_cf_server(vec![(
+        "200 OK",
+        r#"{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}],"result":null}"#,
+    )]);
+    let err4 = sync_subscription_dns_with_base(&sub, &srv_v4_only, &base4, false)
+        .expect_err("CF API error must fail");
+    h4.join().unwrap();
+    assert!(
+        err4.to_string().contains("9109: Invalid access token"),
+        "{err4}"
+    );
+}
+
+#[test]
+fn release_workflow_artifact_pins_match_rust_constants() {
+    let release_yml = include_str!("../.github/workflows/release.yml");
+    for (label, needle) in [
+        ("XRAY_VERSION", XRAY_VERSION),
+        ("XRAY_ZIP_SHA256", XRAY_ZIP_SHA256),
+        ("XRAY_BIN_SHA256", XRAY_BIN_SHA256),
+        ("XRAY_GEOIP_SHA256", XRAY_GEOIP_SHA256),
+        ("XRAY_GEOSITE_SHA256", XRAY_GEOSITE_SHA256),
+        ("AWG_VERSION", AWG_VERSION),
+        ("AWG_COMMIT_SHA1", AWG_COMMIT_SHA1),
+        ("AWG_PREBUILT_SHA256", AWG_PREBUILT_SHA256),
+    ] {
+        assert!(
+            release_yml.contains(needle),
+            ".github/workflows/release.yml is out of sync with artifacts::{label} ({needle})"
+        );
+    }
 }

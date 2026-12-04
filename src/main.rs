@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use clap::Parser;
 
 use kinveil::cli::{Cli, run_cli};

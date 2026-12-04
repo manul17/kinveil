@@ -12,8 +12,6 @@ use crate::validate::{
     normalize_country_code, validate_happ_link, validate_profile_title, validate_throne_link,
 };
 
-pub const DEFAULT_PROFILE_TITLE: &str = "Kinveil";
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompiledRouting {
     pub happ_header: Option<String>,
@@ -369,9 +367,6 @@ pub fn compile_subscription_routing(
         validate_happ_link(h)?;
         out.happ_header = Some(h.clone());
         out.happ_json = None;
-        if !routing.has_compiled_rules() && routing.throne_link.is_none() {
-            out.throne_header = Some(h.clone());
-        }
     }
     if let Some(ref t) = routing.throne_link {
         validate_throne_link(t)?;
@@ -412,15 +407,12 @@ fn format_handle_block(matcher: Option<&str>, target: &str, routing: Option<&str
 
 pub fn render_caddyfile(state: &State) -> Result<String> {
     let sub = &state.subscription;
-    let sub_settings = &state.settings.subscription;
+    let sub_settings = &state.settings().subscription;
     if sub.domain.is_empty() || !sub.base_path.starts_with('/') || !sub.base_path.ends_with('/') {
         bail!("invalid subscription domain or base_path");
     }
     let escaped_prefix = escape_re2(sub.base_path.as_str());
-    let title = sub_settings
-        .profile_title
-        .as_deref()
-        .unwrap_or(DEFAULT_PROFILE_TITLE);
+    let title = sub_settings.profile_title.as_str();
     validate_profile_title(title)?;
     let profile_title_b64 = STANDARD.encode(title.as_bytes());
     let compiled = compile_subscription_routing(&sub_settings.routing)?;

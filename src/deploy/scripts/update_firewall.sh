@@ -63,7 +63,7 @@ parse_cidr_stream() {
         } else {
             if (pfx_str !~ /^[0-9]+$/ || length(pfx_str) > 2) return ""
             rem = pfx_str + 0
-            if (rem < 0 || rem > 32) return ""
+            if (rem < 1 || rem > 32) return ""
         }
         for (i = 1; i <= 4; i++) {
             if (rem >= 8) {
@@ -139,7 +139,7 @@ parse_cidr_stream() {
         } else {
             if (pfx_str !~ /^[0-9]+$/ || length(pfx_str) > 3) return ""
             rem = pfx_str + 0
-            if (rem < 0 || rem > 128) return ""
+            if (rem < 1 || rem > 128) return ""
         }
         for (i = 1; i <= 8; i++) {
             if (rem >= 16) {
@@ -173,7 +173,7 @@ parse_cidr_stream() {
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
         if (line == "") next
         ns = split(line, seg, "/")
-        if (ns > 2) {
+        if (ns > 2 || (ns == 2 && seg[2] == "")) {
             printf "invalid CIDR entry: %s\n", line > "/dev/stderr"
             exit 2
         }
@@ -210,7 +210,7 @@ while IFS= read -r raw_url; do
     url="${url%"${url##*[![:space:]]}"}"
     [ -n "$url" ] || continue
     URL_COUNT=$((URL_COUNT + 1))
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 2 --max-time 60 --max-filesize 33554432 -- "$url" >> "$RAW_DYN"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 2 --max-time 60 --max-filesize 33554432 -- "$url" >> "$RAW_DYN"
     printf '\n' >> "$RAW_DYN"
 done < "$URLS_FILE"
 

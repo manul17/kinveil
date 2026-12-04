@@ -130,22 +130,22 @@ pub fn build_server_bundle(
             server.id
         );
     }
-    let has_sub = state.is_subscription_server(&server.id);
-    let eff = server.effective_config(&state.settings, has_sub);
+    let eff = state.effective_server_config(server);
+    let has_sub = eff.is_subscription;
     let has_vpn = eff.has_any_vpn_protocol;
     let has_xray = eff.has_xray;
     let has_hysteria2 = eff.has_hysteria2;
     let has_awg = eff.has_amneziawg;
     let has_ssh = eff.has_ssh_forwarding;
-    let has_fw_update = has_vpn && state.settings.firewall.auto_update_active();
+    let has_fw_update = has_vpn && state.settings().firewall.auto_update_active();
     let has_traffic = eff.has_traffic;
 
     let gz = GzEncoder::new(Vec::new(), Compression::default());
     let mut tar = Builder::new(gz);
 
     let script = render_install_script(
-        &server.admin_ssh.user,
-        server.admin_ssh.port.get(),
+        &server.ssh.user,
+        server.ssh.port.get(),
         has_vpn,
         has_xray,
         has_awg,
@@ -175,7 +175,7 @@ pub fn build_server_bundle(
         render_resolved_conf().as_bytes(),
     )?;
 
-    let admin_sshd_dropin = render_admin_sshd_dropin(server.admin_ssh.port.get());
+    let admin_sshd_dropin = render_admin_sshd_dropin(server.ssh.port.get());
     append_tar_bytes(
         &mut tar,
         "files/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf",
@@ -183,11 +183,13 @@ pub fn build_server_bundle(
         admin_sshd_dropin.as_bytes(),
     )?;
 
+    stage_admin_key_sync(&mut tar, state)?;
+
     let nft = render_nftables_for_host(state, server)?;
     append_tar_bytes(&mut tar, "files/etc/nftables.conf", 0o644, nft.as_bytes())?;
 
     if has_vpn {
-        let nft_blocked = render_nft_blocked_sets(&state.settings.firewall, fw_lists)?;
+        let nft_blocked = render_nft_blocked_sets(&state.settings().firewall, fw_lists)?;
         append_tar_bytes(
             &mut tar,
             "files/etc/kinveil/nft-blocked.nft",
@@ -203,10 +205,10 @@ pub fn build_server_bundle(
             0o755,
             include_bytes!("scripts/update_firewall.sh"),
         )?;
-        let (base_v4, base_v6) = static_egress_cidrs(&state.settings.firewall)?;
+        let (base_v4, base_v6) = static_egress_cidrs(&state.settings().firewall)?;
         let base_v4_txt = join_lines(&base_v4);
         let base_v6_txt = join_lines(&base_v6);
-        let urls_txt = render_firewall_update_urls(&state.settings.firewall)?;
+        let urls_txt = render_firewall_update_urls(&state.settings().firewall)?;
         append_tar_bytes(
             &mut tar,
             "files/etc/kinveil/firewall/base-ipv4.txt",
@@ -232,7 +234,7 @@ pub fn build_server_bundle(
             render_firewall_update_service().as_bytes(),
         )?;
         let timer =
-            render_firewall_update_timer(state.settings.firewall.auto_update.interval_hours);
+            render_firewall_update_timer(state.settings().firewall.auto_update.interval_hours);
         append_tar_bytes(
             &mut tar,
             "files/etc/systemd/system/kinveil-firewall-update.timer",
@@ -289,7 +291,7 @@ pub fn build_server_bundle(
             0o755,
             include_bytes!("scripts/snapshot_traffic.sh"),
         )?;
-        let config_env = render_traffic_config_env(state.settings.traffic.retention_days);
+        let config_env = render_traffic_config_env(state.settings().traffic.retention_days);
         append_tar_bytes(
             &mut tar,
             "files/etc/kinveil/traffic/config.env",
@@ -368,7 +370,7 @@ pub fn build_server_bundle(
             0o644,
             host_pub.as_bytes(),
         )?;
-        let sshd_conf = render_sshd_config(state, server)?;
+        let sshd_conf = render_sshd_config(state, server);
         append_tar_bytes(
             &mut tar,
             "files/etc/kinveil/ssh/sshd_config",
@@ -435,7 +437,7 @@ fn wrap_sh_command(user: &str, inner: &str) -> String {
 }
 
 pub fn remote_stage_and_exec_cmd(user: &str) -> String {
-    let inner = r#"umask 077; STAGE="$(mktemp -d /run/kinveil-stage.XXXXXX 2>/dev/null || mktemp -d /tmp/kinveil-stage.XXXXXX)"; trap 'rm -rf "$STAGE"' EXIT; tar -xzf - -C "$STAGE" && bash "$STAGE/install.sh" "$STAGE""#;
+    let inner = r#"umask 077; STAGE="$(mktemp -d /run/kinveil-stage.XXXXXX 2>/dev/null || mktemp -d /tmp/kinveil-stage.XXXXXX)"; trap 'rm -rf "$STAGE"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; tar -xzf - -C "$STAGE" && bash "$STAGE/install.sh" "$STAGE""#;
     wrap_sh_command(user, inner)
 }
 
@@ -450,20 +452,48 @@ pub fn remote_wipe_cmd(user: &str, admin_ssh_port: u16) -> String {
     wrap_sh_command(user, &inner)
 }
 
+fn stage_admin_key_sync<W: Write>(tar: &mut Builder<W>, state: &State) -> Result<()> {
+    append_tar_bytes(
+        tar,
+        "meta/sync-admin-key.sh",
+        0o644,
+        include_bytes!("scripts/sync_admin_key.sh"),
+    )?;
+    let admin_auth_key = state.admin_key.authorized_key_line()?;
+    append_tar_bytes(
+        tar,
+        "meta/admin-authorized-key.pub",
+        0o644,
+        admin_auth_key.as_bytes(),
+    )?;
+    if let Some(prev_pub) = state.admin_key.previous_public_key()? {
+        let prev_line = format!("{prev_pub}\n");
+        append_tar_bytes(
+            tar,
+            "meta/admin-previous-key.pub",
+            0o644,
+            prev_line.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn build_disabled_server_bundle(state: &State, server: &Server) -> Result<Vec<u8>> {
     let mut disabled_srv = server.clone();
     disabled_srv.enabled = false;
     let nft = render_nftables_for_host(state, &disabled_srv)?;
     let sysctl = render_sysctl(state, &disabled_srv);
-    let port = server.admin_ssh.port.get();
+    let port = server.ssh.port.get();
+    let user = &server.ssh.user;
     let body = include_str!("scripts/disable.sh");
     let script = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\nSTAGE=\"${{1:?missing staging directory}}\"\nADMIN_SSH_PORT={port}\n{body}"
+        "#!/usr/bin/env bash\nset -euo pipefail\nSTAGE=\"${{1:?missing staging directory}}\"\nADMIN_SSH_USER=\"{user}\"\nADMIN_SSH_PORT={port}\n{body}"
     );
 
     let gz = GzEncoder::new(Vec::new(), Compression::default());
     let mut tar = Builder::new(gz);
     append_tar_bytes(&mut tar, "install.sh", 0o755, script.as_bytes())?;
+    stage_admin_key_sync(&mut tar, state)?;
     append_tar_bytes(&mut tar, "files/etc/nftables.conf", 0o644, nft.as_bytes())?;
     append_tar_bytes(
         &mut tar,

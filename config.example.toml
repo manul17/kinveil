@@ -1,16 +1,18 @@
 # Kinveil global configuration (stored encrypted inside state.enc).
 #
-# Edit safely in RAM via: kinveil config
-# Print active file via:  kinveil config --print
+# Edit safely via:       kinveil config
+# Print active file via: kinveil config --print
 #
-# Every key below is commented out at its built-in default.
+# Keys with built-in defaults are shown commented out at their default values;
+# optional override keys (default unset) show illustrative examples.
 # Uncomment any setting you want to override. Unknown keys are rejected.
 # Your comments and formatting stay intact across all CLI operations.
 
 
 [firewall]
-# Enforced in Linux kernel nftables across ALL VPN protocols (VLESS, Hysteria2, AmneziaWG, SSH)
-# AND mirrored inside Xray egress routing.
+# Enforced in Linux kernel nftables across ALL VPN protocols (VLESS, Hysteria2, AmneziaWG, SSH).
+# Static block_private_networks, block_cidrs, and block_countries are also mirrored inside Xray egress routing;
+# dynamic block_ip_lists are enforced for Xray and SSH at the kernel nftables output chain.
 
 # Block client egress to RFC1918 and CGNAT ranges.
 # Loopback, unspecified, link-local, multicast/reserved, and cloud IMDS addresses are always blocked.
@@ -26,16 +28,16 @@
 # HTTPS URLs serving plain-text IP/CIDR blocklists (one IP/CIDR per line; '#' and ';' comments allowed).
 # block_ip_lists = []
 
+# HTTPS URL templates used for per-country IPv4/IPv6 CIDR fallback during deploy and on-server refresh (`{cc}` = lowercase ISO code).
+# ipv4_country_url = "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv4-aggregated.txt"
+# ipv6_country_url = "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv6-aggregated.txt"
+
 
 [firewall.auto_update]
 # On-server systemd timer that atomically refreshes nftables IP sets without restarting VPN services
 # whenever [firewall].block_countries or [firewall].block_ip_lists is non-empty.
 # enabled = true
 # interval_hours = 24
-
-# HTTPS URL templates used to refresh per-country IPv4 and IPv6 CIDRs (`{cc}` expands to lowercase ISO code).
-# ipv4_country_url = "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv4-aggregated.txt"
-# ipv6_country_url = "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/{cc}/ipv6-aggregated.txt"
 
 
 [firewall.xray]
@@ -81,7 +83,7 @@
 # block_domains = []
 # block_ips = []
 
-# Client Split-DoH resolvers (`domestic_*` resolves bypassed traffic directly; `remote_*` via VPN).
+# Happ client Split-DoH resolvers (`domestic_*` resolves bypassed traffic directly; `remote_*` via VPN; not used by Throne).
 # domestic_doh = "https://1.1.1.1/dns-query"
 # domestic_dns_ip = "1.1.1.1"
 # remote_doh = "https://1.1.1.1/dns-query"
@@ -102,6 +104,7 @@
 
 # Optional fleet-wide REALITY camouflage domain, dialback target (<sni>:443), and XHTTP Host header.
 # Leave sni unset to require explicit --vless-sni per VLESS-enabled server.
+# Setting target or xhttp_host globally requires sni to also be set here.
 # sni = "www.example.com"
 # target = "www.example.com:443"
 # xhttp_host = "cdn.example.com"
@@ -157,7 +160,7 @@
 # Default UDP port for AmneziaWG unless overridden per server.
 # port = 7443
 
-# IPv4 VPN subnet for AmneziaWG (prefix length must be <= /30; .1 is reserved for server).
+# Private RFC1918 or CGNAT IPv4 VPN subnet for AmneziaWG (prefix <= /30; .1 is reserved for server).
 # subnet = "10.8.0.0/16"
 
 # Tunnel interface MTU (1280-1500; lower to 1280-1320 if PPPoE links fragment packets).
@@ -211,22 +214,26 @@
 
 
 [sysctl]
-# Kernel socket buffer sizes written to /etc/sysctl.d/90-kinveil.conf for QUIC/AWG throughput.
-# udp_rmem_max = 16777216
-# udp_wmem_max = 16777216
-# udp_rmem_default = 4194304
-# udp_wmem_default = 4194304
+# Kernel socket buffer sizes (`net.core.{r,w}mem_*`) written to /etc/sysctl.d/90-kinveil.conf for QUIC/AWG throughput.
+# rmem_max = 16777216
+# wmem_max = 16777216
+# rmem_default = 4194304
+# wmem_default = 4194304
 
 
 [artifacts]
-# Optional pinned runtime artifact overrides (HTTPS URL + lowercase hex SHA-256 pairs)
+# Optional pinned runtime artifact overrides (HTTPS URL + 64-hex SHA-256 sub-tables)
 # to update Xray-core, geodata, or amneziawg-go independently of a Kinveil release.
-# For amneziawg-go, point amneziawg_url at a direct linux/amd64 ELF binary and set its SHA-256.
-# xray_zip_url = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
-# xray_zip_sha256 = "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
-# geoip_url = "https://example.com/geoip.dat"
-# geoip_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-# geosite_url = "https://example.com/geosite.dat"
-# geosite_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-# amneziawg_url = "https://example.com/amneziawg-go-linux-amd64"
-# amneziawg_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# For amneziawg, point url at a direct linux/amd64 ELF binary and set its SHA-256.
+# [artifacts.xray_zip]
+# url = "https://example.com/Xray-linux-64.zip"
+# sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# [artifacts.geoip]
+# url = "https://example.com/geoip.dat"
+# sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# [artifacts.geosite]
+# url = "https://example.com/geosite.dat"
+# sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# [artifacts.amneziawg]
+# url = "https://example.com/amneziawg-go-linux-amd64"
+# sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

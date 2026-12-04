@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use time::{Date, Month};
 
 use crate::deploy::remote::remote_bash_stdin_cmd;
-use crate::deploy::ssh::run_ssh;
+use crate::deploy::ssh::{SshAuth, run_ssh};
 use crate::state::{Server, VpnProtocol};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -225,7 +225,12 @@ pub fn parse_traffic_probe_output(
     }
 }
 
-pub fn query_remote_traffic(servers: &[&Server], from: Date, to: Date) -> Vec<ServerTrafficReport> {
+pub fn query_remote_traffic(
+    servers: &[&Server],
+    auth: SshAuth<'_>,
+    from: Date,
+    to: Date,
+) -> Vec<ServerTrafficReport> {
     let script = build_traffic_probe_script(from, to);
     std::thread::scope(|scope| {
         let handles: Vec<_> = servers
@@ -234,8 +239,15 @@ pub fn query_remote_traffic(servers: &[&Server], from: Date, to: Date) -> Vec<Se
                 let server = *server;
                 let script = &script;
                 scope.spawn(move || {
-                    let remote_cmd = remote_bash_stdin_cmd(&server.admin_ssh.user);
-                    match run_ssh(&server.admin_ssh, remote_cmd, Some(script.as_bytes())) {
+                    let remote_cmd = remote_bash_stdin_cmd(&server.ssh.user);
+                    let host = server.ssh_host();
+                    match run_ssh(
+                        &server.ssh,
+                        &host,
+                        auth,
+                        remote_cmd,
+                        Some(script.as_bytes()),
+                    ) {
                         Ok(out) => parse_traffic_probe_output(&server.id, &out.stdout, from, to),
                         Err(e) => ServerTrafficReport {
                             server_id: server.id.clone(),

@@ -1,22 +1,32 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::num::NonZeroU16;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use common::{TempPrivateDir, valid_deployable_state};
-use kinveil::crypto::{generate_hysteria_self_signed_cert, generate_x25519_reality_keypair};
+use kinveil::crypto::{
+    decode_32byte_nonzero_standard_b64, decode_32byte_url_safe_no_pad_b64,
+    generate_awg_obfuscation_for, generate_hysteria_self_signed_cert,
+    generate_x25519_reality_private_key, normalize_unencrypted_ed25519_private_key,
+    openssh_public_key_fingerprint,
+};
 use kinveil::state::{
-    ArtifactSettings, DEFAULT_CONFIG_TOML, IntOrRange, SCHEMA_VERSION, SecretString, Settings,
-    State, ValueSource, VpnProtocol, parse_config_toml,
+    ArtifactPin, ArtifactSettings, AwgObfuscationOverrides, DEFAULT_CONFIG_TOML, IntOrRange,
+    SCHEMA_VERSION, SecretString, Settings, State, ValueSource, VpnProtocol, parse_config_toml,
 };
 use kinveil::store::{
     HEADER_LEN, MAGIC, acquire_state_lock, backup_existing_state, commit_state_mutation,
     decode_state, decrypt_bytes, encrypt_bytes, encrypt_bytes_with_params, max_backup_revision,
     read_encrypted_file, verify_private_dir, write_encrypted_atomic,
 };
-use kinveil::validate::{validate_for_deploy, validate_state};
+use kinveil::validate::{
+    validate_for_deploy, validate_hostname, validate_ssh_identity_file, validate_state,
+};
 
 #[test]
 fn vault_encrypt_decrypt_wrong_passphrase_and_aad_tamper() {
@@ -110,8 +120,11 @@ fn atomic_write_permissions_locking_and_symlink_guards() {
 
     write_encrypted_atomic(&state_path, &state, pass).expect("atomic initial write");
 
-    let meta = fs::symlink_metadata(&state_path).expect("stat state");
-    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(&state_path).expect("stat state");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
 
     let loaded = read_encrypted_file(&state_path, pass).expect("read encrypted file");
     assert_eq!(loaded, state);
@@ -138,17 +151,48 @@ fn atomic_write_permissions_locking_and_symlink_guards() {
     assert!(bad_mut.is_err());
     let still_good = read_encrypted_file(&state_path, pass).expect("re-read untouched vault");
     assert_eq!(still_good.revision, 2);
-    assert_eq!(still_good.settings.subscription.update_interval_hours, 24);
+    assert_eq!(still_good.settings().subscription.update_interval_hours, 24);
 
-    // Symlink state file must be rejected
-    let link_path = tmp.path.join("link-state.enc");
-    symlink(&state_path, &link_path).expect("symlink");
-    assert!(read_encrypted_file(&link_path, pass).is_err());
+    // Symlink / junction guards must reject redirected state paths
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path.join("link-state.enc");
+        symlink(&state_path, &link_path).expect("symlink");
+        assert!(read_encrypted_file(&link_path, pass).is_err());
 
-    // Loose directory permissions rejected
-    fs::set_permissions(&tmp.path, Permissions::from_mode(0o755)).expect("chmod 0755");
-    assert!(verify_private_dir(&tmp.path).is_err());
-    fs::set_permissions(&tmp.path, Permissions::from_mode(0o700)).expect("restore 0700");
+        // Loose directory permissions rejected
+        fs::set_permissions(&tmp.path, Permissions::from_mode(0o755)).expect("chmod 0755");
+        assert!(verify_private_dir(&tmp.path).is_err());
+        fs::set_permissions(&tmp.path, Permissions::from_mode(0o700)).expect("restore 0700");
+    }
+
+    #[cfg(windows)]
+    {
+        let link_path = tmp.path.join("link-state.enc");
+        match std::os::windows::fs::symlink_file(&state_path, &link_path) {
+            Ok(()) => assert!(read_encrypted_file(&link_path, pass).is_err()),
+            // Non-elevated Windows hosts without Developer Mode return ERROR_PRIVILEGE_NOT_HELD (1314).
+            Err(err) if err.raw_os_error() == Some(1314) => {}
+            Err(err) => panic!("unexpected symlink_file error: {err}"),
+        }
+
+        // Directory junctions require no elevated privileges on Windows and must be rejected.
+        let real_dir = tmp.path.join("real-vault-dir");
+        let junction_dir = tmp.path.join("junction-vault-dir");
+        fs::create_dir(&real_dir).expect("create real dir");
+        let mklink = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction_dir)
+            .arg(&real_dir)
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            mklink.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mklink.stderr)
+        );
+        assert!(verify_private_dir(&junction_dir).is_err());
+    }
 }
 
 #[test]
@@ -158,7 +202,7 @@ fn committed_state_v1_fixture_round_trips() {
     let plaintext =
         decrypt_bytes(fixture_bytes, "correct-horse-battery-staple").expect("decrypt fixture");
     let state = decode_state(&plaintext).expect("decode fixture");
-    assert_eq!(state.config_toml, DEFAULT_CONFIG_TOML);
+    assert_eq!(state.config_toml(), DEFAULT_CONFIG_TOML);
     validate_state(&state).expect("validate fixture");
     validate_for_deploy(&state).expect("fixture deployable");
 }
@@ -169,6 +213,7 @@ fn rolling_backups_retain_newest_twenty_revisions() {
     let state_path = tmp.path.join("state.enc");
     let dummy_enc = encrypt_bytes_with_params(b"{}", "secret-passphrase", 8_192, 1, 1).unwrap();
     fs::write(&state_path, &dummy_enc).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&state_path, Permissions::from_mode(0o600)).unwrap();
 
     for rev in 1..=25u64 {
@@ -176,6 +221,7 @@ fn rolling_backups_retain_newest_twenty_revisions() {
     }
 
     let backups_dir = tmp.path.join("backups");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&backups_dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -185,6 +231,7 @@ fn rolling_backups_retain_newest_twenty_revisions() {
         .unwrap()
         .filter_map(|e| {
             let e = e.ok()?;
+            #[cfg(unix)]
             assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o600);
             let name = e.file_name().into_string().ok()?;
             let n = name.strip_prefix("state.")?.strip_suffix(".enc")?;
@@ -198,6 +245,7 @@ fn rolling_backups_retain_newest_twenty_revisions() {
     // Custom vault stems write and track stem-prefixed rolling backups without colliding.
     let custom_path = tmp.path.join("prod-vault.enc");
     fs::write(&custom_path, &dummy_enc).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&custom_path, Permissions::from_mode(0o600)).unwrap();
     backup_existing_state(&custom_path, 42).expect("write custom stem backup");
     assert!(backups_dir.join("prod-vault.42.enc").exists());
@@ -219,6 +267,17 @@ fn serialized_state_omits_derived_public_keys_and_round_trips() {
     let vpn = srv.vpn.as_ref().unwrap();
     let ssh_fwd = &vpn.ssh_forwarding;
 
+    assert!(
+        !raw_json.contains(
+            state
+                .admin_key
+                .public_key()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+        )
+    );
     assert!(!raw_json.contains(&alice.amneziawg_public_key().unwrap()));
     assert!(
         !raw_json.contains(
@@ -279,6 +338,7 @@ fn debug_output_redacts_all_secret_strings() {
     assert!(debug_str.contains("<redacted>"));
 
     assert!(!debug_str.contains(state.subscription.base_path.as_str()));
+    assert!(!debug_str.contains(state.admin_key.private_key.as_str()));
     let cf = state.subscription.cloudflare.as_ref().unwrap();
     assert!(!debug_str.contains(cf.api_token.as_str()));
 
@@ -362,7 +422,7 @@ fn validation_invariants_and_negative_checks() {
         .private_key = SecretString::new("not-valid-x25519-key");
     assert!(validate_state(&bad_x25519).is_err());
     // Note: valid 32-byte URL_SAFE_NO_PAD private key derives cleanly
-    let (fresh_priv, _) = generate_x25519_reality_keypair();
+    let fresh_priv = generate_x25519_reality_private_key();
     let mut good_x25519 = base.clone();
     good_x25519.servers[0]
         .vpn
@@ -450,9 +510,11 @@ fn config_example_toml_defaults_all_uncommented_and_preserves_comments() {
         .map(|line| {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("# ")
-                && let Some((lhs, _rhs)) = rest.split_once(" = ")
-                && !lhs.is_empty()
-                && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && ((rest.starts_with('[') && rest.ends_with(']'))
+                    || rest.split_once(" = ").is_some_and(|(lhs, _)| {
+                        !lhs.is_empty()
+                            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    }))
             {
                 rest
             } else {
@@ -464,16 +526,8 @@ fn config_example_toml_defaults_all_uncommented_and_preserves_comments() {
 
     let all_settings = parse_config_toml(&uncommented_all)
         .expect("all commented keys in config.example.toml parse");
-    assert_eq!(
-        all_settings.subscription.routing.happ_link.as_deref(),
-        Some("happ://routing/onadd/example")
-    );
-    assert_eq!(
-        all_settings.subscription.routing.throne_link.as_deref(),
-        Some("throne://route/example")
-    );
     let mut expected = Settings::default();
-    expected.subscription.profile_title = Some("Kinveil".to_owned());
+    expected.subscription.profile_title = "Kinveil".to_owned();
     expected.subscription.routing.happ_link = Some("happ://routing/onadd/example".to_owned());
     expected.subscription.routing.throne_link = Some("throne://route/example".to_owned());
     expected.vless.sni = Some("www.example.com".to_owned());
@@ -499,25 +553,22 @@ fn config_example_toml_defaults_all_uncommented_and_preserves_comments() {
     expected.amneziawg.obfuscation.content_padding_addition =
         Some(IntOrRange::Range("16-40".to_owned()));
     expected.artifacts = ArtifactSettings {
-        xray_zip_url: Some(
-            "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip"
-                .to_owned(),
-        ),
-        xray_zip_sha256: Some(
-            "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82".to_owned(),
-        ),
-        geoip_url: Some("https://example.com/geoip.dat".to_owned()),
-        geoip_sha256: Some(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-        ),
-        geosite_url: Some("https://example.com/geosite.dat".to_owned()),
-        geosite_sha256: Some(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-        ),
-        amneziawg_url: Some("https://example.com/amneziawg-go-linux-amd64".to_owned()),
-        amneziawg_sha256: Some(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-        ),
+        xray_zip: Some(ArtifactPin {
+            url: "https://example.com/Xray-linux-64.zip".to_owned(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        }),
+        geoip: Some(ArtifactPin {
+            url: "https://example.com/geoip.dat".to_owned(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        }),
+        geosite: Some(ArtifactPin {
+            url: "https://example.com/geosite.dat".to_owned(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        }),
+        amneziawg: Some(ArtifactPin {
+            url: "https://example.com/amneziawg-go-linux-amd64".to_owned(),
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        }),
     };
     assert_eq!(all_settings, expected);
 
@@ -542,10 +593,10 @@ mtu = 1320 # inline comment
     state.set_config_toml(custom_toml).expect("set custom TOML");
     let json = serde_json::to_vec(&state).expect("serialize state");
     let decoded = decode_state(&json).expect("decode state");
-    assert_eq!(decoded.config_toml, custom_toml);
-    assert!(!decoded.settings.firewall.xray.block_bittorrent);
-    assert_eq!(decoded.settings.ssh_forwarding.port.get(), 2224);
-    assert_eq!(decoded.settings.amneziawg.mtu, 1320);
+    assert_eq!(decoded.config_toml(), custom_toml);
+    assert!(!decoded.settings().firewall.xray.block_bittorrent);
+    assert_eq!(decoded.settings().ssh_forwarding.port.get(), 2224);
+    assert_eq!(decoded.settings().amneziawg.mtu, 1320);
 }
 
 #[test]
@@ -553,19 +604,19 @@ fn ssh_option_injection_and_invalid_sni_rejected() {
     let base = valid_deployable_state();
 
     let mut bad_ssh_host = base.clone();
-    bad_ssh_host.servers[0].admin_ssh.host = "-oProxyCommand=id".to_owned();
+    bad_ssh_host.servers[0].ssh.host = Some("-oProxyCommand=id".to_owned());
     assert!(validate_state(&bad_ssh_host).is_err());
 
     let mut bad_ssh_space = base.clone();
-    bad_ssh_space.servers[0].admin_ssh.host = "bad host".to_owned();
+    bad_ssh_space.servers[0].ssh.host = Some("bad host".to_owned());
     assert!(validate_state(&bad_ssh_space).is_err());
 
     let mut bad_ssh_bracket = base.clone();
-    bad_ssh_bracket.servers[0].admin_ssh.host = "[2001:db8::1]".to_owned();
+    bad_ssh_bracket.servers[0].ssh.host = Some("[2001:db8::1]".to_owned());
     assert!(validate_state(&bad_ssh_bracket).is_err());
 
     let mut good_v6_ssh_host = base.clone();
-    good_v6_ssh_host.servers[0].admin_ssh.host = "2001:db8::1".to_owned();
+    good_v6_ssh_host.servers[0].ssh.host = Some("2001:db8::1".to_owned());
     validate_state(&good_v6_ssh_host).expect("unbracketed IPv6 SSH host passes");
 
     let mut bad_mapped_v6 = base.clone();
@@ -578,24 +629,25 @@ fn ssh_option_injection_and_invalid_sni_rejected() {
     assert!(validate_state(&dup_v6).is_err());
 
     let mut bad_ssh_user = base.clone();
-    bad_ssh_user.servers[0].admin_ssh.user = "-baduser".to_owned();
+    bad_ssh_user.servers[0].ssh.user = "-baduser".to_owned();
     assert!(validate_state(&bad_ssh_user).is_err());
 
-    let mut bad_ssh_key_opt = base.clone();
-    bad_ssh_key_opt.servers[0].admin_ssh.identity_file = Some("-oProxyCommand=id".to_owned());
-    assert!(validate_state(&bad_ssh_key_opt).is_err());
+    assert!(validate_ssh_identity_file("-oProxyCommand=id", "--ssh-key").is_err());
+    assert!(validate_ssh_identity_file("   ", "--ssh-key").is_err());
+    assert!(validate_ssh_identity_file("/tmp/key\n", "--ssh-key").is_err());
+    validate_ssh_identity_file("/home/ops/.ssh/id_ed25519", "--ssh-key")
+        .expect("valid transient SSH identity_file passes");
+    validate_ssh_identity_file(r"C:\Users\ops\.ssh\id_ed25519", "--ssh-key")
+        .expect("valid Windows transient SSH identity_file passes");
 
-    let mut bad_ssh_key_empty = base.clone();
-    bad_ssh_key_empty.servers[0].admin_ssh.identity_file = Some("   ".to_owned());
-    assert!(validate_state(&bad_ssh_key_empty).is_err());
+    let mut bad_vault_admin_key = base.clone();
+    bad_vault_admin_key.admin_key.private_key = SecretString::new("not-a-valid-openssh-key");
+    assert!(validate_state(&bad_vault_admin_key).is_err());
 
-    let mut bad_ssh_key_ctrl = base.clone();
-    bad_ssh_key_ctrl.servers[0].admin_ssh.identity_file = Some("/tmp/key\n".to_owned());
-    assert!(validate_state(&bad_ssh_key_ctrl).is_err());
-
-    let mut good_ssh_key = base.clone();
-    good_ssh_key.servers[0].admin_ssh.identity_file = Some("/home/ops/.ssh/id_ed25519".to_owned());
-    validate_state(&good_ssh_key).expect("valid SSH identity_file passes");
+    let mut dup_prev_admin_key = base.clone();
+    dup_prev_admin_key.admin_key.previous_private_key =
+        Some(dup_prev_admin_key.admin_key.private_key.clone());
+    assert!(validate_state(&dup_prev_admin_key).is_err());
 
     let mut bad_sni = base.clone();
     bad_sni.servers[0].vpn.as_mut().expect("vpn role").vless.sni =
@@ -678,39 +730,54 @@ fn ssh_option_injection_and_invalid_sni_rejected() {
     assert!(validate_state(&short_base).is_err());
 
     // [vless], [hysteria2], [subscription], [firewall], [firewall.auto_update], [firewall.xray],
-    // [dns], [amneziawg], [artifacts], and [subscription.routing] rejections
+    // [dns], [amneziawg], [sysctl], [artifacts.*], and [subscription.routing] rejections
     for invalid_toml in [
         "[vless]\nfingerprint = \"not-a-utls-fp\"\n",
         "[vless]\nstream = false\npacket = false\n",
+        "[vless]\ntarget = \"edge.example.com:443\"\n",
+        "[vless]\nxhttp_host = \"cdn.example.com\"\n",
         "[hysteria2]\nmasquerade_url = \"https://127.0.0.1:8080\"\n",
-        "[artifacts]\nxray_zip_url = \"https://example.com/xray.zip\"\n",
-        "[artifacts]\namneziawg_url = \"http://example.com/awg\"\namneziawg_sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+        "[hysteria2]\nmasquerade_url = \"https://127.1/\"\n",
+        "[hysteria2]\nmasquerade_url = \"https://2130706433/\"\n",
+        "[hysteria2]\nmasquerade_url = \"https://0177.0.0.1/\"\n",
+        "[hysteria2]\nmasquerade_url = \"https://0x7f000001/\"\n",
+        "[hysteria2]\nalpn = [\"h3;bad\"]\n",
+        "[artifacts.amneziawg]\nurl = \"http://example.com/awg\"\nsha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+        "[artifacts.xray_zip]\nurl = \"https://2852039166/xray.zip\"\nsha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
         "[subscription]\nprofile_title = \"Bad\\nTitle\"\n",
+        "[subscription]\nupdate_interval_hours = 8761\n",
         "[firewall]\nblock_countries = [\"germany\"]\n",
         "[firewall]\nblock_countries = [\"xx\"]\n",
         "[firewall]\nblock_cidrs = [\"not-an-ip\"]\n",
         "[firewall]\nblock_cidrs = [\"geoip:de\"]\n",
+        "[firewall]\nblock_cidrs = [\"0.0.0.0/0\"]\n",
+        "[firewall]\nblock_cidrs = [\"::/0\"]\n",
         "[firewall]\nblock_ip_lists = [\"http://example.com/list.txt\"]\n",
         "[firewall]\nblock_ip_lists = [\"https://127.0.0.1/list.txt\"]\n",
+        "[firewall]\nblock_ip_lists = [\"https://[64:ff9b::127.0.0.1]/list.txt\"]\n",
+        "[firewall]\nblock_ip_lists = [\"https://[::127.0.0.1]/list.txt\"]\n",
         "[firewall]\nblock_ip_lists = [\"https://2001:db8::8888/list.txt\"]\n",
+        "[firewall]\nipv4_country_url = \"https://example.com/static.txt\"\n",
+        "[firewall]\nipv6_country_url = \"http://example.com/{cc}.txt\"\n",
         "[firewall.auto_update]\ninterval_hours = 0\n",
-        "[firewall.auto_update]\nipv4_country_url = \"https://example.com/static.txt\"\n",
-        "[firewall.auto_update]\nipv6_country_url = \"http://example.com/{cc}.txt\"\n",
+        "[firewall.auto_update]\ninterval_hours = 8761\n",
         "[firewall.xray]\nblock_domains = [\"bad host!\"]\n",
         "[firewall.xray]\nblock_domain_lists = [\"https://169.254.169.254/domains.txt\"]\n",
         "[firewall]\nblock_cidrs = [\"1.1.1.0/24\"]\n",
         "[dns]\nxray_servers = []\n",
+        "[dns]\nxray_servers = [\" 1.1.1.1 \"]\n",
         "[dns]\nxray_servers = [\"https+local://127.0.0.1/dns-query\"]\n",
         "[dns]\nxray_servers = [\"http://1.1.1.1/dns-query\"]\n",
         "[dns]\nxray_servers = [\"169.254.169.254\"]\n",
         "[dns]\namneziawg_servers = []\n",
         "[dns]\namneziawg_servers = [\"127.0.0.1\"]\n",
         "[dns]\namneziawg_servers = [\"10.0.0.1\"]\n",
-        "[amneziawg]\nsubnet = \"198.51.100.0/24\"\n[dns]\namneziawg_servers = [\"198.51.100.53\"]\n",
+        "[amneziawg]\nsubnet = \"198.51.100.0/24\"\n",
+        "[amneziawg]\nrekey_timeout = 0\n",
         "[vless.xhttp]\npath = \"no-leading-slash\"\n",
         "[vless.xhttp]\npath = \"/bad?query\"\n",
-        "[artifacts]\ngeoip_url = \"https://example.com/geoip.dat\"\n",
-        "[artifacts]\ngeosite_sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+        "[sysctl]\nrmem_max = 0\n",
+        "[sysctl]\nwmem_max = 2147483648\n",
         "[subscription.routing]\nbypass_countries = [\"12\"]\n",
         "[subscription.routing]\nblock_countries = [\"xx\"]\n",
         "[subscription.routing]\nbypass_countries = [\"de\"]\nblock_countries = [\"DE\"]\n",
@@ -730,6 +797,54 @@ fn ssh_option_injection_and_invalid_sni_rejected() {
             "expected validate_state error for:\n{invalid_toml}"
         );
     }
+
+    // Partial [artifacts.*] sub-tables missing required url/sha256 fail at TOML parse time.
+    for partial_artifact in [
+        "[artifacts.xray_zip]\nurl = \"https://example.com/xray.zip\"\n",
+        "[artifacts.geoip]\nurl = \"https://example.com/geoip.dat\"\n",
+        "[artifacts.geosite]\nsha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+    ] {
+        let mut s = base.clone();
+        assert!(
+            s.set_config_toml(partial_artifact).is_err(),
+            "expected TOML parse error for partial pin:\n{partial_artifact}"
+        );
+    }
+
+    // Hostname validator rejects dotted IPv4 and non-canonical numeric/hex IP forms;
+    // server public_ipv4 rejects 0.0.0.0/8 and 240.0.0.0/4.
+    for bad_host in [
+        "127.0.0.1",
+        "127.1",
+        "2130706433",
+        "0177.0.0.1",
+        "0x7f000001",
+    ] {
+        assert!(
+            validate_hostname(bad_host, "test").is_err(),
+            "expected validate_hostname rejection for '{bad_host}'"
+        );
+    }
+    for bad_ip in ["0.1.2.3", "240.0.0.1"] {
+        let mut s = base.clone();
+        s.servers[0].public_ipv4 = bad_ip.parse().unwrap();
+        assert!(
+            validate_state(&s).is_err(),
+            "expected public_ipv4 rejection for {bad_ip}"
+        );
+    }
+    let mut bad_label = base.clone();
+    bad_label.servers[0].label = "a".repeat(65);
+    assert!(validate_state(&bad_label).is_err());
+
+    let mut bad_cf_tok = base;
+    bad_cf_tok
+        .subscription
+        .cloudflare
+        .as_mut()
+        .unwrap()
+        .api_token = SecretString::new("bad\rtoken");
+    assert!(validate_state(&bad_cf_tok).is_err());
 }
 
 #[test]
@@ -766,7 +881,7 @@ fn two_layer_effective_config_and_awg_override_validation() {
     )
     .unwrap();
     validate_state(&base).expect("[vless].sni satisfies server without override");
-    let eff_cfg = base.servers[0].effective_config(&base.settings, true);
+    let eff_cfg = base.effective_server_config(&base.servers[0]);
     assert_eq!(
         eff_cfg.vless_sni,
         Some(("cfg.example.com".to_owned(), ValueSource::Config))
@@ -784,7 +899,7 @@ fn two_layer_effective_config_and_awg_override_validation() {
     //    target/xhttp_host, config.toml's target/xhttp_host are NOT inherited.
     let mut sni_override = base.clone();
     sni_override.servers[0].vpn.as_mut().unwrap().vless.sni = Some("srv.example.com".to_owned());
-    let eff_srv = sni_override.servers[0].effective_config(&sni_override.settings, true);
+    let eff_srv = sni_override.effective_server_config(&sni_override.servers[0]);
     assert_eq!(
         eff_srv.vless_sni,
         Some(("srv.example.com".to_owned(), ValueSource::Server))
@@ -798,7 +913,7 @@ fn two_layer_effective_config_and_awg_override_validation() {
     // If server explicitly sets the same SNI as config.toml, config target/xhttp_host apply unless overridden.
     let mut same_sni = base.clone();
     same_sni.servers[0].vpn.as_mut().unwrap().vless.sni = Some("CFG.EXAMPLE.COM".to_owned());
-    let eff_same = same_sni.servers[0].effective_config(&same_sni.settings, true);
+    let eff_same = same_sni.effective_server_config(&same_sni.servers[0]);
     assert_eq!(
         eff_same.vless_target,
         Some(("edge.cfg.example.com:443".to_owned(), ValueSource::Config))
@@ -816,8 +931,8 @@ fn two_layer_effective_config_and_awg_override_validation() {
         )
         .unwrap();
     validate_state(&awg_ok).expect("valid AWG config overrides validate");
-    let eff_awg = awg_ok.servers[0]
-        .effective_config(&awg_ok.settings, true)
+    let eff_awg = awg_ok
+        .effective_server_config(&awg_ok.servers[0])
         .awg_obfuscation
         .unwrap();
     assert_eq!(eff_awg.jc, 7);
@@ -874,7 +989,7 @@ fn two_layer_effective_config_and_awg_override_validation() {
 
     // 5. Per-server traffic toggle and [traffic].retention_days validation
     let mut tr_state = valid_deployable_state();
-    let eff_default = tr_state.servers[0].effective_config(&tr_state.settings, true);
+    let eff_default = tr_state.effective_server_config(&tr_state.servers[0]);
     assert!(!eff_default.has_traffic);
 
     // [traffic].enabled is no longer a config key (strict deny_unknown_fields)
@@ -889,11 +1004,125 @@ fn two_layer_effective_config_and_awg_override_validation() {
         .unwrap();
     tr_state.servers[0].vpn.as_mut().unwrap().traffic = true;
     validate_state(&tr_state).expect("per-server traffic with retention_days validates");
-    let eff_srv_on = tr_state.servers[0].effective_config(&tr_state.settings, true);
+    let eff_srv_on = tr_state.effective_server_config(&tr_state.servers[0]);
     assert!(eff_srv_on.has_traffic);
 
     // Subscription-only server (vpn = None) never enables traffic accounting
     tr_state.servers[0].vpn = None;
-    let eff_sub_only = tr_state.servers[0].effective_config(&tr_state.settings, true);
+    let eff_sub_only = tr_state.effective_server_config(&tr_state.servers[0]);
     assert!(!eff_sub_only.has_traffic);
+}
+
+#[test]
+fn awg_obfuscation_generator_avoids_partial_override_collisions_and_crypto_checks() {
+    // Partial global overrides must never cause generated per-server AWG obfuscation to collide.
+    for overrides in [
+        AwgObfuscationOverrides {
+            jmin: Some(300),
+            ..Default::default()
+        },
+        AwgObfuscationOverrides {
+            jmax: Some(40),
+            ..Default::default()
+        },
+        AwgObfuscationOverrides {
+            s1: Some(40),
+            ..Default::default()
+        },
+        AwgObfuscationOverrides {
+            s2: Some(96),
+            ..Default::default()
+        },
+        AwgObfuscationOverrides {
+            h1: Some(IntOrRange::Range("5-1800000000".to_owned())),
+            ..Default::default()
+        },
+    ] {
+        let mut s = valid_deployable_state();
+        for srv in &mut s.servers {
+            if let Some(vpn) = srv.vpn.as_mut() {
+                vpn.amneziawg.obfuscation = generate_awg_obfuscation_for(&overrides);
+            }
+        }
+        let toml = format!(
+            "[amneziawg.obfuscation]\n{}{}{}{}{}",
+            overrides
+                .jmin
+                .map_or(String::new(), |v| format!("jmin = {v}\n")),
+            overrides
+                .jmax
+                .map_or(String::new(), |v| format!("jmax = {v}\n")),
+            overrides
+                .s1
+                .map_or(String::new(), |v| format!("s1 = {v}\n")),
+            overrides
+                .s2
+                .map_or(String::new(), |v| format!("s2 = {v}\n")),
+            overrides
+                .h1
+                .as_ref()
+                .map_or(String::new(), |v| format!("h1 = \"{v}\"\n")),
+        );
+        s.set_config_toml(toml).unwrap();
+        validate_state(&s).expect("merged state with partial AWG override must validate");
+    }
+
+    // Strict Base64 dialects + all-zero rejection.
+    let zero_std = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let zero_url = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert!(decode_32byte_nonzero_standard_b64(zero_std).is_err());
+    assert!(decode_32byte_nonzero_standard_b64(zero_url).is_err());
+    assert!(decode_32byte_url_safe_no_pad_b64(zero_std).is_err());
+
+    let mut zero_hpk = valid_deployable_state();
+    zero_hpk.servers[0]
+        .vpn
+        .as_mut()
+        .unwrap()
+        .amneziawg
+        .obfuscation
+        .header_protection_key = SecretString::new(zero_std);
+    assert!(validate_state(&zero_hpk).is_err());
+
+    // Admin SSH private key parser accepts UTF-8 BOM and rejects encrypted or non-Ed25519 keys.
+    let state = valid_deployable_state();
+    let with_bom = format!("\u{feff}{}", state.admin_key.private_key.as_str());
+    let norm = normalize_unencrypted_ed25519_private_key(&with_bom).expect("UTF-8 BOM accepted");
+    assert_eq!(norm.as_str(), state.admin_key.private_key.as_str());
+
+    let fp = openssh_public_key_fingerprint(&state.admin_key.public_key().unwrap());
+    assert!(fp.starts_with("ssh-ed25519 SHA256:"));
+
+    // Encrypted Ed25519 OpenSSH private key and non-Ed25519 (ECDSA) key rejected.
+    const ENCRYPTED_ED25519_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBn2DExgF
+/MYalnHJBhBh9xAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIPl0Py1PPc/BT1Ao
+mP97Ptt4/+OotqdA/hpTz4QtMPLpAAAAkOBrFgtdr8NnYwZ7iN/npvIEOdPr3NnIiGRmVa
+vmmDnRJ1GQV384SYULDiHZf6GGBMBzFZ3ZaQhldOt4QvEghI8zKAm/ZWSvDcFv2zSjO6US
+wTAPPck3KukgParmDPHI9XJfHNEaVV4EoXFQ0b32SficKh08bIibAecC5zdwyO4xLWrDoG
+UWBcFQ67dddMHi0w==
+-----END OPENSSH PRIVATE KEY-----
+";
+    let enc_err = normalize_unencrypted_ed25519_private_key(ENCRYPTED_ED25519_PEM)
+        .expect_err("passphrase-encrypted admin SSH key must be rejected");
+    assert!(
+        enc_err.to_string().contains("passphrase-encrypted"),
+        "{enc_err}"
+    );
+
+    const ECDSA_P256_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS
+1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRtbqYrAeBmAbqYENapiHHQulUi1YbM
+kUSdnRovo8/oj3thduljb3fFSh4AeqTLVaL4ICl28zRXSbvW4sXRTYDYAAAAqE7blEpO25
+RKAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBG1upisB4GYBupgQ
+1qmIcdC6VSLVhsyRRJ2dGi+jz+iPe2F26WNvd8VKHgB6pMtVovggKXbzNFdJu9bixdFNgN
+gAAAAhANlr68MyKS3R8txGjuUv2nMthOqWCYciGseIs3JnwmXaAAAACnRlc3QtZWNkc2EB
+AgMEBQ==
+-----END OPENSSH PRIVATE KEY-----
+";
+    let ecdsa_err = normalize_unencrypted_ed25519_private_key(ECDSA_P256_PEM)
+        .expect_err("non-Ed25519 admin SSH key must be rejected");
+    assert!(ecdsa_err.to_string().contains("Ed25519"), "{ecdsa_err}");
 }

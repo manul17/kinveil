@@ -1,24 +1,32 @@
 //! Static configuration and invariant validation for encrypted vault state.
 
 use std::collections::HashSet;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use ssh_key::PublicKey;
 
-use crate::crypto::{decode_32byte_b64, parse_and_verify_hysteria_cert, verify_x25519_pair};
+use crate::crypto::{decode_32byte_nonzero_standard_b64, parse_and_verify_hysteria_cert};
 use crate::render::ResolvedFirewallLists;
 use crate::render::amneziawg::{render_apply_script, render_server_uapi};
 use crate::render::caddy::{compile_subscription_routing, render_caddyfile};
-use crate::render::firewall::{render_nftables, render_nftables_for_host, render_sysctl};
-use crate::render::ssh_forwarding::{render_authorized_keys, render_sshd_config};
+use crate::render::firewall::render_nftables;
+use crate::render::ssh_forwarding::render_authorized_keys;
 use crate::render::subscriptions::{SubVariant, render_subscription_body};
-use crate::render::traffic::{
-    render_traffic_config_env, render_traffic_flush_service, render_traffic_service,
-    render_traffic_timer, render_traffic_users_conf,
-};
+use crate::render::traffic::render_traffic_users_conf;
 use crate::render::xray::render_xray_config;
-use crate::state::{AwgObfuscation, IntOrRange, SCHEMA_VERSION, Server, State, parse_range_u32};
+use crate::state::{
+    ArtifactPin, AwgObfuscation, IntOrRange, SCHEMA_VERSION, Server, State, parse_range_u32,
+};
+
+fn is_numeric_or_hex_tld(label: &str) -> bool {
+    label.bytes().all(|b| b.is_ascii_digit())
+        || ((label.starts_with("0x") || label.starts_with("0X"))
+            && label.len() > 2
+            && label[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 fn validate_domain_labels(host: &str, allow_single_label: bool, field: &str) -> Result<()> {
     if host.is_empty()
@@ -29,6 +37,7 @@ fn validate_domain_labels(host: &str, allow_single_label: bool, field: &str) -> 
     {
         bail!("{field} must be a valid DNS hostname");
     }
+    let mut last_label = "";
     for label in host.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -40,6 +49,10 @@ fn validate_domain_labels(host: &str, allow_single_label: bool, field: &str) -> 
         {
             bail!("{field} contains an invalid DNS label");
         }
+        last_label = label;
+    }
+    if !allow_single_label && is_numeric_or_hex_tld(last_label) {
+        bail!("{field} must be a valid DNS hostname (numeric/hex TLD is not permitted)");
     }
     Ok(())
 }
@@ -57,9 +70,12 @@ pub fn validate_ssh_host(host: &str, field: &str) -> Result<()> {
     if host.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
-    if !host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    if host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         bail!("{field} must be a valid hostname or IP address without leading '-' or whitespace");
     }
@@ -80,7 +96,7 @@ pub fn validate_ssh_user(user: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates an optional OpenSSH identity file path without permitting option injection.
+/// Validates a transient OpenSSH `--ssh-key` file path without permitting option injection.
 pub fn validate_ssh_identity_file(path: &str, field: &str) -> Result<()> {
     if path.trim().is_empty()
         || path.len() > 1024
@@ -91,6 +107,28 @@ pub fn validate_ssh_identity_file(path: &str, field: &str) -> Result<()> {
             "{field} must be a non-empty file path (<= 1024 chars) without leading '-' or control characters"
         );
     }
+    Ok(())
+}
+
+/// Validates that a transient `--ssh-key` path is lexically safe and refers to an existing readable file.
+pub fn validate_existing_ssh_identity_file(path: &Path, field: &str) -> Result<()> {
+    let raw = path.to_string_lossy();
+    validate_ssh_identity_file(&raw, field)?;
+    let meta = fs::metadata(path).with_context(|| {
+        format!(
+            "{field} file {} does not exist or is unreadable",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        bail!("{field} path {} is not a regular file", path.display());
+    }
+    fs::File::open(path).with_context(|| {
+        format!(
+            "{field} file {} cannot be opened for reading",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -229,13 +267,16 @@ pub fn validate_domain_selector(raw: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parses an IP address or CIDR literal and canonicalizes host bits via `trunc()`.
+/// Parses a non-`/0` IP address or CIDR literal and canonicalizes host bits via `trunc()`.
 pub fn parse_cidr_or_ip(raw: &str, field: &str) -> Result<ipnet::IpNet> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         bail!("{field} entry {raw:?} is empty or contains invalid characters");
     }
     if let Ok(net) = trimmed.parse::<ipnet::IpNet>() {
+        if net.prefix_len() == 0 {
+            bail!("{field} entry {raw:?} must not use a /0 catch-all prefix");
+        }
         return Ok(net.trunc());
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
@@ -298,8 +339,12 @@ fn validate_global_dns_ip(ip: IpAddr, field: &str) -> Result<()> {
 }
 
 fn validate_xray_dns_server(entry: &str, blocked_cidrs: &[ipnet::IpNet]) -> Result<()> {
-    let trimmed = entry.trim();
-    if let Some(rest) = trimmed.strip_prefix("https+local://") {
+    if entry != entry.trim() || entry.is_empty() {
+        bail!(
+            "dns.xray_servers entry {entry:?} must not be empty or have leading/trailing whitespace"
+        );
+    }
+    if let Some(rest) = entry.strip_prefix("https+local://") {
         let as_https = format!("https://{rest}");
         let host = parse_http_url_host(&as_https, "dns.xray_servers", true)?;
         if let Ok(ip) = host.parse::<IpAddr>()
@@ -309,7 +354,7 @@ fn validate_xray_dns_server(entry: &str, blocked_cidrs: &[ipnet::IpNet]) -> Resu
         }
         return Ok(());
     }
-    let ip: IpAddr = trimmed.parse().map_err(|_| {
+    let ip: IpAddr = entry.parse().map_err(|_| {
         anyhow!("dns.xray_servers entry {entry:?} must be an 'https+local://' DoH URL or global IP address")
     })?;
     validate_global_dns_ip(ip, "dns.xray_servers")?;
@@ -347,12 +392,25 @@ fn is_disallowed_ipv6_dial(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4_dial(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    // Deprecated IPv4-compatible `::/96` (e.g. `::127.0.0.1`) and NAT64 well-known `64:ff9b::/96`.
+    let is_ipv4_compatible = segs[0..6] == [0; 6];
+    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
     ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
-        || (seg0 & 0xFE00) == 0xFC00
-        || (seg0 & 0xFFC0) == 0xFE80
+        || is_ipv4_compatible
+        || is_nat64_well_known
+        || (segs[0] & 0xFE00) == 0xFC00
+        || (segs[0] & 0xFFC0) == 0xFE80
+}
+
+fn validate_dial_host_unbracketed(host: &str, field: &str) -> Result<()> {
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    let dns_host = host.strip_suffix('.').unwrap_or(host);
+    validate_domain_labels(dns_host, false, field)
 }
 
 fn validate_non_local_dial_host(host: &str, field: &str) -> Result<()> {
@@ -365,13 +423,7 @@ fn validate_non_local_dial_host(host: &str, field: &str) -> Result<()> {
         bail!("{field} must not target localhost");
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        let disallowed = match ip {
-            IpAddr::V4(v4) => is_disallowed_ipv4_dial(v4),
-            IpAddr::V6(v6) => is_disallowed_ipv6_dial(v6),
-        };
-        if disallowed {
-            bail!("{field} must not target loopback, private, link-local, or reserved IP {ip}");
-        }
+        validate_global_dns_ip(ip, field)?;
     }
     Ok(())
 }
@@ -421,13 +473,13 @@ fn parse_http_url_host<'a>(url: &'a str, field: &str, require_https: bool) -> Re
         if port == 0 {
             bail!("{field} port must be >= 1");
         }
-        validate_ssh_host(h, field)?;
+        validate_dial_host_unbracketed(h, field)?;
         h
     } else {
         if authority.contains(':') || authority.contains('[') || authority.contains(']') {
             bail!("{field} IPv6 addresses must be bracketed as [ipv6]");
         }
-        validate_ssh_host(authority, field)?;
+        validate_dial_host_unbracketed(authority, field)?;
         authority
     };
     validate_non_local_dial_host(host, field)?;
@@ -439,6 +491,10 @@ fn validate_http_url(url: &str, field: &str, require_https: bool) -> Result<()> 
     Ok(())
 }
 
+pub(crate) fn validate_https_url(url: &str, field: &str) -> Result<()> {
+    validate_http_url(url, field, true)
+}
+
 fn validate_country_url_template(tpl: &str, field: &str) -> Result<()> {
     if !tpl.contains("{cc}") {
         bail!("{field} must contain the '{{cc}}' country-code placeholder");
@@ -447,24 +503,16 @@ fn validate_country_url_template(tpl: &str, field: &str) -> Result<()> {
     validate_http_url(&sample, field, true)
 }
 
-fn validate_artifact_pair(
-    url: Option<&str>,
-    sha256: Option<&str>,
-    url_field: &str,
-    sha_field: &str,
-) -> Result<()> {
-    match (url, sha256) {
-        (None, None) => Ok(()),
-        (Some(u), Some(digest)) => {
-            validate_http_url(u, url_field, true)?;
-            let clean = digest.trim();
-            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("{sha_field} must be a 64-character hexadecimal SHA-256 digest");
-            }
-            Ok(())
-        }
-        _ => bail!("{url_field} and {sha_field} must both be set together"),
+fn validate_artifact_pin(pin: Option<&ArtifactPin>, section: &str) -> Result<()> {
+    let Some(pin) = pin else {
+        return Ok(());
+    };
+    validate_http_url(&pin.url, &format!("{section}.url"), true)?;
+    let clean = pin.sha256.trim();
+    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{section}.sha256 must be a 64-character hexadecimal SHA-256 digest");
     }
+    Ok(())
 }
 
 fn is_valid_uuid(uuid: &str) -> bool {
@@ -501,7 +549,7 @@ fn parse_target_host<'a>(target: &'a str, field: &str) -> Result<&'a str> {
         if host.contains(':') || host.contains('[') || host.contains(']') {
             bail!("{field} IPv6 addresses must be bracketed as [ipv6]:port");
         }
-        validate_ssh_host(host, field)?;
+        validate_dial_host_unbracketed(host, field)?;
         (host, p)
     };
     validate_non_local_dial_host(host, field)?;
@@ -598,7 +646,8 @@ fn validate_awg_obfuscation(obf: &AwgObfuscation, server_id: &str) -> Result<()>
             validate_awg_cps_line(val, &format!("server {server_id}"), name)?;
         }
     }
-    decode_32byte_b64(obf.header_protection_key.as_str())?;
+    decode_32byte_nonzero_standard_b64(obf.header_protection_key.as_str())
+        .map_err(|e| anyhow!("server {server_id}: invalid amneziawg header_protection_key: {e}"))?;
     obf.content_padding_addition
         .validate(&format!("{scope}.content_padding_addition"))?;
     Ok(())
@@ -630,7 +679,7 @@ fn validate_vless_target_value(state: &State, target: &str, field: &str) -> Resu
         }) {
             bail!("{field} ({target}) must not point at a managed server IP ({target_ip})");
         }
-        for raw_cidr in &state.settings.firewall.block_cidrs {
+        for raw_cidr in &state.settings().firewall.block_cidrs {
             let net = parse_cidr_or_ip(raw_cidr, "firewall.block_cidrs")?;
             if net.contains(&target_ip) {
                 bail!(
@@ -653,8 +702,16 @@ fn validate_vless_xhttp_host_value(state: &State, host: &str, field: &str) -> Re
     Ok(())
 }
 
+fn validate_positive_int_or_range(val: &IntOrRange, field: &str) -> Result<()> {
+    let (lo, _hi) = val.bounds(field)?;
+    if lo == 0 {
+        bail!("{field} must be >= 1");
+    }
+    Ok(())
+}
+
 fn validate_settings(state: &State) -> Result<()> {
-    let settings = &state.settings;
+    let settings = state.settings();
     let awg_subnet = settings.validated_awg_subnet()?;
 
     let fw = &settings.firewall;
@@ -669,17 +726,11 @@ fn validate_settings(state: &State) -> Result<()> {
     for url in &fw.block_ip_lists {
         validate_http_url(url, "firewall.block_ip_lists", true)?;
     }
-    if fw.auto_update.interval_hours == 0 {
-        bail!("firewall.auto_update.interval_hours must be >= 1");
+    validate_country_url_template(&fw.ipv4_country_url, "firewall.ipv4_country_url")?;
+    validate_country_url_template(&fw.ipv6_country_url, "firewall.ipv6_country_url")?;
+    if !(1..=8760).contains(&fw.auto_update.interval_hours) {
+        bail!("firewall.auto_update.interval_hours must be in 1..=8760");
     }
-    validate_country_url_template(
-        &fw.auto_update.ipv4_country_url,
-        "firewall.auto_update.ipv4_country_url",
-    )?;
-    validate_country_url_template(
-        &fw.auto_update.ipv6_country_url,
-        "firewall.auto_update.ipv6_country_url",
-    )?;
     for domain in &fw.xray.block_domains {
         validate_domain_selector(domain, "firewall.xray.block_domains")?;
     }
@@ -717,12 +768,10 @@ fn validate_settings(state: &State) -> Result<()> {
         }
     }
 
-    if settings.subscription.update_interval_hours == 0 {
-        bail!("subscription.update_interval_hours must be >= 1");
+    if !(1..=8760).contains(&settings.subscription.update_interval_hours) {
+        bail!("subscription.update_interval_hours must be in 1..=8760");
     }
-    if let Some(title) = &settings.subscription.profile_title {
-        validate_profile_title(title)?;
-    }
+    validate_profile_title(&settings.subscription.profile_title)?;
 
     let routing = &settings.subscription.routing;
     for cc in &routing.bypass_countries {
@@ -768,12 +817,15 @@ fn validate_settings(state: &State) -> Result<()> {
     }
     let _ = compile_subscription_routing(routing)?;
 
-    if settings.sysctl.udp_rmem_default == 0
-        || settings.sysctl.udp_wmem_default == 0
-        || settings.sysctl.udp_rmem_max < settings.sysctl.udp_rmem_default
-        || settings.sysctl.udp_wmem_max < settings.sysctl.udp_wmem_default
+    let max_sysctl = i32::MAX as u32;
+    if settings.sysctl.rmem_default == 0
+        || settings.sysctl.wmem_default == 0
+        || settings.sysctl.rmem_max < settings.sysctl.rmem_default
+        || settings.sysctl.wmem_max < settings.sysctl.wmem_default
+        || settings.sysctl.rmem_max > max_sysctl
+        || settings.sysctl.wmem_max > max_sysctl
     {
-        bail!("sysctl buffer limits are inconsistent or zero");
+        bail!("sysctl buffer limits must be within 1..={max_sysctl} with max >= default");
     }
 
     let vless = &settings.vless;
@@ -784,9 +836,15 @@ fn validate_settings(state: &State) -> Result<()> {
         validate_vless_sni_value(state, sni, "vless.sni")?;
     }
     if let Some(target) = &vless.target {
+        if vless.sni.is_none() {
+            bail!("vless.target in config.toml requires vless.sni to also be set");
+        }
         validate_vless_target_value(state, target, "vless.target")?;
     }
     if let Some(host) = &vless.xhttp_host {
+        if vless.sni.is_none() {
+            bail!("vless.xhttp_host in config.toml requires vless.sni to also be set");
+        }
         validate_vless_xhttp_host_value(state, host, "vless.xhttp_host")?;
     }
     const SUPPORTED_FINGERPRINTS: &[&str] = &[
@@ -818,8 +876,18 @@ fn validate_settings(state: &State) -> Result<()> {
     vless.xmux.validate()?;
 
     let h2 = &settings.hysteria2;
-    if h2.alpn.is_empty() || h2.alpn.iter().any(|a| a.trim().is_empty()) {
-        bail!("hysteria2.alpn must contain at least one non-empty ALPN token");
+    if h2.alpn.is_empty()
+        || h2.alpn.iter().any(|a| {
+            a.is_empty()
+                || a.len() > 64
+                || !a
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'))
+        })
+    {
+        bail!(
+            "hysteria2.alpn must contain non-empty ASCII ALPN tokens (1..=64 chars: [A-Za-z0-9._/-])"
+        );
     }
     validate_http_url(&h2.masquerade_url, "hysteria2.masquerade_url", false)?;
     if h2.udp_idle_timeout_secs < 5 {
@@ -830,15 +898,14 @@ fn validate_settings(state: &State) -> Result<()> {
     if awg.mtu < 1280 || awg.mtu > 1500 {
         bail!("amneziawg.mtu must be in 1280..=1500");
     }
-    awg.rekey_after_time
-        .validate("amneziawg.rekey_after_time")?;
-    awg.rekey_timeout.validate("amneziawg.rekey_timeout")?;
-    awg.reject_after_time
-        .validate("amneziawg.reject_after_time")?;
-    awg.keepalive_timeout
-        .validate("amneziawg.keepalive_timeout")?;
-    awg.max_handshake_attempts
-        .validate("amneziawg.max_handshake_attempts")?;
+    validate_positive_int_or_range(&awg.rekey_after_time, "amneziawg.rekey_after_time")?;
+    validate_positive_int_or_range(&awg.rekey_timeout, "amneziawg.rekey_timeout")?;
+    validate_positive_int_or_range(&awg.reject_after_time, "amneziawg.reject_after_time")?;
+    validate_positive_int_or_range(&awg.keepalive_timeout, "amneziawg.keepalive_timeout")?;
+    validate_positive_int_or_range(
+        &awg.max_handshake_attempts,
+        "amneziawg.max_handshake_attempts",
+    )?;
     let obf = &awg.obfuscation;
     if let Some(jc) = obf.jc
         && (jc == 0 || jc > 128)
@@ -910,30 +977,10 @@ fn validate_settings(state: &State) -> Result<()> {
         bail!("traffic.retention_days must be in 1..=3650");
     }
 
-    validate_artifact_pair(
-        settings.artifacts.xray_zip_url.as_deref(),
-        settings.artifacts.xray_zip_sha256.as_deref(),
-        "artifacts.xray_zip_url",
-        "artifacts.xray_zip_sha256",
-    )?;
-    validate_artifact_pair(
-        settings.artifacts.geoip_url.as_deref(),
-        settings.artifacts.geoip_sha256.as_deref(),
-        "artifacts.geoip_url",
-        "artifacts.geoip_sha256",
-    )?;
-    validate_artifact_pair(
-        settings.artifacts.geosite_url.as_deref(),
-        settings.artifacts.geosite_sha256.as_deref(),
-        "artifacts.geosite_url",
-        "artifacts.geosite_sha256",
-    )?;
-    validate_artifact_pair(
-        settings.artifacts.amneziawg_url.as_deref(),
-        settings.artifacts.amneziawg_sha256.as_deref(),
-        "artifacts.amneziawg_url",
-        "artifacts.amneziawg_sha256",
-    )?;
+    validate_artifact_pin(settings.artifacts.xray_zip.as_ref(), "artifacts.xray_zip")?;
+    validate_artifact_pin(settings.artifacts.geoip.as_ref(), "artifacts.geoip")?;
+    validate_artifact_pin(settings.artifacts.geosite.as_ref(), "artifacts.geosite")?;
+    validate_artifact_pin(settings.artifacts.amneziawg.as_ref(), "artifacts.amneziawg")?;
     Ok(())
 }
 
@@ -945,9 +992,13 @@ fn validate_server(
     ssh_pubs: &mut HashSet<String>,
 ) -> Result<()> {
     validate_server_id(&server.id)?;
-    if server.label.trim().is_empty() || server.label.chars().any(|c| c.is_control() || c == '#') {
+    let label_trimmed = server.label.trim();
+    if label_trimmed.is_empty()
+        || label_trimmed.chars().count() > 64
+        || server.label.chars().any(|c| c.is_control() || c == '#')
+    {
         bail!(
-            "server {}: label must not be empty or contain # or control characters",
+            "server {}: label must be 1..=64 characters without '#' or control characters",
             server.id
         );
     }
@@ -955,16 +1006,32 @@ fn validate_server(
         validate_note(note, &format!("server.{}.note", server.id))?;
     }
 
+    let v4_octets = server.public_ipv4.octets();
     if server.public_ipv4.is_unspecified()
+        || v4_octets[0] == 0
         || server.public_ipv4.is_loopback()
         || server.public_ipv4.is_link_local()
         || server.public_ipv4.is_multicast()
         || server.public_ipv4.is_broadcast()
+        || v4_octets[0] >= 240
     {
         bail!(
             "server {}: invalid public_ipv4 {}",
             server.id,
             server.public_ipv4
+        );
+    }
+    if state
+        .settings()
+        .amneziawg
+        .subnet
+        .contains(&server.public_ipv4)
+    {
+        bail!(
+            "server {}: public_ipv4 {} must not fall inside amneziawg.subnet ({})",
+            server.id,
+            server.public_ipv4,
+            state.settings().amneziawg.subnet
         );
     }
     if let Some(ip6) = server.public_ipv6
@@ -977,25 +1044,14 @@ fn validate_server(
         bail!("server {}: invalid public_ipv6 {ip6}", server.id);
     }
 
-    validate_ssh_host(
-        &server.admin_ssh.host,
-        &format!("server.{}.admin_ssh.host", server.id),
-    )?;
-    validate_ssh_user(
-        &server.admin_ssh.user,
-        &format!("server.{}.admin_ssh.user", server.id),
-    )?;
-    if let Some(identity_file) = &server.admin_ssh.identity_file {
-        validate_ssh_identity_file(
-            identity_file,
-            &format!("server.{}.admin_ssh.identity_file", server.id),
-        )?;
+    if let Some(ref host) = server.ssh.host {
+        validate_ssh_host(host, &format!("server.{}.ssh.host", server.id))?;
     }
-    PublicKey::from_openssh(server.admin_ssh.host_public_key.trim())
-        .map_err(|_| anyhow!("server {}: invalid admin_ssh.host_public_key", server.id))?;
+    validate_ssh_user(&server.ssh.user, &format!("server.{}.ssh.user", server.id))?;
+    PublicKey::from_openssh(server.ssh.host_public_key.trim())
+        .map_err(|_| anyhow!("server {}: invalid ssh.host_public_key", server.id))?;
 
-    let is_sub = state.is_subscription_server(&server.id);
-    let eff = server.effective_config(&state.settings, is_sub);
+    let eff = state.effective_server_config(server);
     if server.enabled
         && !eff.has_vless
         && !eff.has_hysteria2
@@ -1011,7 +1067,7 @@ fn validate_server(
 
     // Active TCP & UDP port collision checks within a single server.
     let mut tcp_ports = HashSet::new();
-    tcp_ports.insert(server.admin_ssh.port.get());
+    tcp_ports.insert(server.ssh.port.get());
     if eff.has_vless && !tcp_ports.insert(eff.vless_port) {
         bail!(
             "server {}: VLESS TCP port {} collides with another service",
@@ -1051,7 +1107,7 @@ fn validate_server(
                 server.id
             );
         }
-        if eff.vless_wanted && !state.settings.vless.stream && !state.settings.vless.packet {
+        if eff.vless_wanted && !state.settings().vless.stream && !state.settings().vless.packet {
             bail!(
                 "server {}: VLESS is enabled via server protocols override, so vless.stream or vless.packet must be true in config.toml",
                 server.id
@@ -1113,12 +1169,6 @@ fn validate_server(
         let vr_pub = vr
             .public_key()
             .map_err(|_| anyhow!("server {}: invalid REALITY X25519 private key", server.id))?;
-        verify_x25519_pair(vr.private_key.as_str(), &vr_pub).map_err(|_| {
-            anyhow!(
-                "server {}: REALITY X25519 keypair derivation failed",
-                server.id
-            )
-        })?;
         if !vless_pubs.insert(vr_pub) {
             bail!("server {}: duplicate REALITY public key", server.id);
         }
@@ -1148,17 +1198,13 @@ fn validate_server(
                 server.id
             )
         })?;
-        verify_x25519_pair(awg.private_key.as_str(), &awg_pub).map_err(|_| {
-            anyhow!(
-                "server {}: AmneziaWG server X25519 keypair derivation failed",
-                server.id
-            )
-        })?;
         if !awg_pubs.insert(awg_pub) {
             bail!("server {}: duplicate AmneziaWG public key", server.id);
         }
         validate_awg_obfuscation(&awg.obfuscation, &server.id)?;
-        if let Some(ref merged_obf) = eff.awg_obfuscation {
+        if eff.has_amneziawg
+            && let Some(ref merged_obf) = eff.awg_obfuscation
+        {
             validate_awg_obfuscation(merged_obf, &server.id)?;
         }
 
@@ -1204,6 +1250,19 @@ pub fn validate_state(state: &State) -> Result<()> {
 
     validate_settings(state)?;
 
+    let admin_pub = state
+        .admin_key
+        .public_key()
+        .map_err(|e| anyhow!("invalid admin_key.private_key: {e}"))?;
+    if let Some(prev_pub) = state
+        .admin_key
+        .previous_public_key()
+        .map_err(|e| anyhow!("invalid admin_key.previous_private_key: {e}"))?
+        && prev_pub == admin_pub
+    {
+        bail!("admin_key.previous_private_key must differ from admin_key.private_key");
+    }
+
     validate_hostname(&state.subscription.domain, "subscription.domain")?;
     validate_base_path(state.subscription.base_path.as_str())?;
     if let Some(sub_id) = &state.subscription.server_id
@@ -1213,7 +1272,12 @@ pub fn validate_state(state: &State) -> Result<()> {
     }
     if let Some(cf) = &state.subscription.cloudflare {
         validate_cloudflare_zone_and_ttl(&cf.zone_id, cf.ttl)?;
-        if cf.api_token.trim().is_empty() || cf.api_token.chars().any(char::is_whitespace) {
+        if cf.api_token.trim().is_empty()
+            || cf
+                .api_token
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
             bail!("subscription.cloudflare.api_token is invalid");
         }
     }
@@ -1235,7 +1299,7 @@ pub fn validate_state(state: &State) -> Result<()> {
             bail!("duplicate or zero user uid {}", user.uid);
         }
         max_uid = max_uid.max(user.uid);
-        let _ = state.settings.awg_user_cidr(user.uid)?;
+        let _ = state.settings().awg_user_cidr(user.uid)?;
 
         let tok = user.subscription_token.as_str();
         if !(16..=128).contains(&tok.len())
@@ -1277,18 +1341,8 @@ pub fn validate_state(state: &State) -> Result<()> {
         if !awg_pubs.insert(awg_pub) {
             bail!("duplicate AmneziaWG public key for uid {}", user.uid);
         }
-        let awg_psk = decode_32byte_b64(user.amneziawg.preshared_key.as_str()).map_err(|_| {
-            anyhow!(
-                "invalid AmneziaWG pre-shared key for uid {} (expected 32-byte base64)",
-                user.uid
-            )
-        })?;
-        if awg_psk.iter().all(|&b| b == 0) {
-            bail!(
-                "AmneziaWG pre-shared key for uid {} must not be all zeros",
-                user.uid
-            );
-        }
+        let _ = decode_32byte_nonzero_standard_b64(user.amneziawg.preshared_key.as_str())
+            .map_err(|e| anyhow!("invalid AmneziaWG pre-shared key for uid {}: {e}", user.uid))?;
 
         let ssh_pub = user
             .ssh_public_key()
@@ -1337,7 +1391,7 @@ pub fn validate_state(state: &State) -> Result<()> {
         )?;
     }
 
-    // Trial-render all active server configurations and subscriptions in memory.
+    // Trial-render active server configurations and subscriptions in memory.
     let empty_lists = ResolvedFirewallLists::default();
     let enabled_user_count = state.enabled_users_by_uid().len();
     let sample_uids: Vec<u32> = if enabled_user_count == 0 {
@@ -1347,33 +1401,29 @@ pub fn validate_state(state: &State) -> Result<()> {
     };
     let sample_dns = ["1.1.1.1".parse::<IpAddr>().expect("valid static IP")];
     let mut has_enabled_vpn_protocol = false;
+    let mut any_awg = false;
+    let mut any_ssh = false;
+    let mut any_traffic = false;
     for server in state.servers.iter().filter(|s| s.enabled) {
-        let is_sub = state.is_subscription_server(&server.id);
-        let eff = server.effective_config(&state.settings, is_sub);
+        let eff = state.effective_server_config(server);
         if eff.has_xray {
             has_enabled_vpn_protocol = true;
             let _ = render_xray_config(state, server, &empty_lists)?;
         }
         if eff.has_amneziawg {
             has_enabled_vpn_protocol = true;
+            any_awg = true;
             let _ = render_server_uapi(state, server)?;
-            let _ = render_apply_script(state)?;
         }
-        let _ = render_sysctl(state, server);
         if eff.is_subscription {
             let _ = render_caddyfile(state)?;
         }
         if eff.has_ssh_forwarding {
             has_enabled_vpn_protocol = true;
-            let _ = render_sshd_config(state, server)?;
-            let _ = render_authorized_keys(state)?;
+            any_ssh = true;
         }
         if eff.has_traffic {
-            let _ = render_traffic_config_env(state.settings.traffic.retention_days);
-            let _ = render_traffic_users_conf(state)?;
-            let _ = render_traffic_service();
-            let _ = render_traffic_timer();
-            let _ = render_traffic_flush_service(eff.has_xray);
+            any_traffic = true;
         }
         let _ = render_nftables(
             state,
@@ -1383,9 +1433,17 @@ pub fn validate_state(state: &State) -> Result<()> {
             &sample_dns,
             &empty_lists,
         )?;
-        let _ = render_nftables_for_host(state, server)?;
     }
 
+    if any_awg {
+        let _ = render_apply_script(state)?;
+    }
+    if any_ssh {
+        let _ = render_authorized_keys(state)?;
+    }
+    if any_traffic {
+        let _ = render_traffic_users_conf(state)?;
+    }
     if has_enabled_vpn_protocol {
         for (name, user) in state.enabled_users_by_uid() {
             let _ = render_subscription_body(state, name, user, SubVariant::Happ)?;
@@ -1402,11 +1460,11 @@ pub fn validate_for_deploy(state: &State) -> Result<()> {
     if !state.users.values().any(|u| u.enabled) {
         bail!("cannot deploy with zero enabled users");
     }
-    if !state.servers.iter().any(|s| {
-        s.enabled
-            && s.effective_config(&state.settings, false)
-                .has_any_vpn_protocol
-    }) {
+    if !state
+        .servers
+        .iter()
+        .any(|s| s.enabled && state.effective_server_config(s).has_any_vpn_protocol)
+    {
         bail!("cannot deploy without at least one enabled 'vpn' server with active protocols");
     }
     if state.active_subscription_server().is_none() {
