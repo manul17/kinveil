@@ -3,13 +3,15 @@ use std::net::{IpAddr, Ipv4Addr};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use ed25519_dalek::SigningKey;
 use rand::{Rng, RngExt};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, PublicKeyData, SanType,
 };
 use sha2::{Digest, Sha256};
-use ssh_key::private::{Ed25519Keypair, KeypairData};
+use ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey, KeypairData};
+use ssh_key::public::Ed25519PublicKey;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use time::{Duration, OffsetDateTime};
 use x509_parser::extensions::GeneralName;
@@ -197,7 +199,11 @@ pub fn generate_awg_psk() -> SecretString {
 pub fn generate_openssh_ed25519(comment: &str) -> Result<(SecretString, String)> {
     let mut seed = Zeroizing::new([0u8; 32]);
     rand::rng().fill_bytes(seed.as_mut());
-    let kp = Ed25519Keypair::from_seed(&seed);
+    let signing = SigningKey::from_bytes(&seed);
+    let kp = Ed25519Keypair {
+        public: Ed25519PublicKey(signing.verifying_key().to_bytes()),
+        private: Ed25519PrivateKey::from_bytes(&seed),
+    };
     let priv_key = PrivateKey::new(KeypairData::Ed25519(kp), comment)
         .map_err(|e| anyhow!("failed to construct Ed25519 private key: {e}"))?;
     let priv_pem = priv_key
@@ -256,6 +262,14 @@ fn parse_unencrypted_ed25519_private_key(priv_pem: &str) -> Result<PrivateKey> {
     }
     if priv_key.algorithm() != Algorithm::Ed25519 {
         bail!("SSH private key must use Ed25519 algorithm");
+    }
+    if let KeypairData::Ed25519(kp) = priv_key.key_data() {
+        let derived = SigningKey::from_bytes(&kp.private.to_bytes())
+            .verifying_key()
+            .to_bytes();
+        if derived != kp.public.0 {
+            bail!("SSH Ed25519 private key public-key field does not match private seed");
+        }
     }
     Ok(priv_key)
 }
