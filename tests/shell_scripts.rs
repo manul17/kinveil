@@ -316,6 +316,7 @@ fn rendered_nftables_pass_kernel_nft_syntax_check_when_available() {
             ),
         )
         .unwrap();
+        fs::create_dir_all(include_dir.path().join("nft-input.d")).unwrap();
         let staged_host_nft = render_nftables_for_host(&state, srv1).unwrap().replace(
             "/etc/kinveil/",
             &format!("{}/", include_dir.path().display()),

@@ -13,5 +13,6 @@ table inet kinveil {
         ip protocol icmp accept
         meta l4proto ipv6-icmp accept
         tcp dport 2220 accept
+        include "/etc/kinveil/nft-input.d/*.nft"
     }
 }

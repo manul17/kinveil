@@ -336,6 +336,7 @@ fn render_nftables_inner(
     state: &State,
     server: &Server,
     eff: &EffectiveServerConfig,
+    input_dropin: Option<&str>,
     blocked_sets_block: Option<&str>,
     egress_tail: Option<&str>,
     traffic_tail: Option<&str>,
@@ -367,6 +368,9 @@ fn render_nftables_inner(
         if eff.has_ssh_forwarding {
             let _ = writeln!(out, "        tcp dport {} accept", eff.ssh_forwarding_port);
         }
+    }
+    if let Some(dropin) = input_dropin {
+        out.push_str(dropin);
     }
     out.push_str("    }\n");
 
@@ -479,6 +483,7 @@ pub fn render_nftables(
         state,
         server,
         &eff,
+        None,
         blocked_sets.as_deref(),
         tail.as_deref(),
         traffic_tail.as_deref(),
@@ -486,16 +491,26 @@ pub fn render_nftables(
 }
 
 /// Render `/etc/nftables.conf` for target Debian hosts where `/etc/kinveil/nft-blocked.nft`,
-/// `/etc/kinveil/nft-egress.nft`, and optional `/etc/kinveil/nft-traffic.nft` are included.
+/// `/etc/kinveil/nft-egress.nft`, `/etc/kinveil/nft-input.d/*.nft`, and optional
+/// `/etc/kinveil/nft-traffic.nft` are included.
 pub fn render_nftables_for_host(state: &State, server: &Server) -> Result<String> {
     let eff = state.effective_server_config(server);
+    let input_dropin = Some("        include \"/etc/kinveil/nft-input.d/*.nft\"\n");
     let blocked_sets = (server.enabled && eff.has_any_vpn_protocol)
         .then_some("    include \"/etc/kinveil/nft-blocked.nft\"\n");
     let need_egress = server.enabled && (eff.has_xray || eff.has_ssh_forwarding);
     let tail = need_egress.then_some("    include \"/etc/kinveil/nft-egress.nft\"\n");
     let traffic_tail = (server.enabled && eff.has_traffic)
         .then_some("    include \"/etc/kinveil/nft-traffic.nft\"\n");
-    render_nftables_inner(state, server, &eff, blocked_sets, tail, traffic_tail)
+    render_nftables_inner(
+        state,
+        server,
+        &eff,
+        input_dropin,
+        blocked_sets,
+        tail,
+        traffic_tail,
+    )
 }
 
 pub fn render_firewall_update_urls(fw: &FirewallSettings) -> Result<String> {

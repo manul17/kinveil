@@ -18,6 +18,7 @@ table inet kinveil {
         udp dport 7443 accept
         tcp dport { 80, 443 } accept
         tcp dport 2222 accept
+        include "/etc/kinveil/nft-input.d/*.nft"
     }
     include "/etc/kinveil/nft-blocked.nft"
     chain forward {

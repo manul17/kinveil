@@ -611,6 +611,9 @@ else
     rm -f /etc/kinveil/nft-traffic.nft
 fi
 
+# Ensure co-hosted nftables input drop-in directory exists before validating.
+install -d -m 0755 -o root -g root /etc/kinveil/nft-input.d
+
 # Validate nftables BEFORE disabling ufw or mutating /etc/nftables.conf.
 nft -c -f "$STAGE/files/etc/nftables.conf"
 install_if_changed "$STAGE/files/etc/nftables.conf" /etc/nftables.conf 0644 || true
