@@ -642,6 +642,8 @@ if [ "$HAS_SUB" -eq 1 ]; then
     chmod 0644 /etc/kinveil/.managed-sub
     chown root:root /etc/kinveil/.managed-sub
 
+    install -d -m 0755 -o root -g root /etc/caddy/conf.d
+
     if ! CADDY_TEST_OUT="$(caddy validate --config "$STAGE/files/etc/caddy/Caddyfile" --adapter caddyfile 2>&1)"; then
         printf '%s\n' "$CADDY_TEST_OUT" >&2
         exit 1

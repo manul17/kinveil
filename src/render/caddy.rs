@@ -484,6 +484,8 @@ pub fn render_caddyfile(state: &State) -> Result<String> {
         respond 404
     }}
 }}
+
+import /etc/caddy/conf.d/*.caddy
 "#,
         domain = sub.domain,
         prefix = escaped_prefix,

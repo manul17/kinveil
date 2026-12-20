@@ -46,3 +46,5 @@ sub.example.com {
         respond 404
     }
 }
+
+import /etc/caddy/conf.d/*.caddy
