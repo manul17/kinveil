@@ -283,6 +283,12 @@ fn print_server_details(state: &crate::state::State, srv: &Server) -> Result<()>
             eff.ssh_forwarding_port,
             port_src(vpn.ssh_forwarding.port),
         );
+        for (port, exit, exit_port) in state.hysteria2_relays(srv) {
+            println!(
+                "  Hysteria2 relay: {port}/udp → {}:{exit_port}/udp",
+                exit.id
+            );
+        }
 
         let sni_disp = eff.vless_sni.as_ref().map_or_else(
             || "(unset)".to_owned(),
@@ -1049,6 +1055,16 @@ pub(super) fn cmd_server(
             for id in &ids {
                 if !state.servers.iter().any(|s| s.id == *id) {
                     bail!("unknown server '{id}'");
+                }
+                // A dangling relay would fail validation after a destructive remote wipe.
+                if state
+                    .settings()
+                    .hysteria2
+                    .relays
+                    .iter()
+                    .any(|r| r.entry == *id || r.exit == *id)
+                {
+                    bail!("remove Hysteria2 relays referencing '{id}' with 'kinveil config' first");
                 }
             }
             if wipe {

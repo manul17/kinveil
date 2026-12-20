@@ -339,6 +339,15 @@ pub struct Hysteria2Settings {
     pub alpn: Vec<String>,
     pub masquerade_url: String,
     pub udp_idle_timeout_secs: u32,
+    pub relays: Vec<Hysteria2Relay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2Relay {
+    pub entry: String,
+    pub exit: String,
+    pub port: NonZeroU16,
 }
 
 impl Default for Hysteria2Settings {
@@ -349,6 +358,7 @@ impl Default for Hysteria2Settings {
             alpn: vec!["h3".to_owned()],
             masquerade_url: DEFAULT_MASQUERADE_URL.to_owned(),
             udp_idle_timeout_secs: 60,
+            relays: Vec::new(),
         }
     }
 }

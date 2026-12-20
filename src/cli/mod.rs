@@ -199,6 +199,12 @@ pub(crate) fn print_servers_section(state: &State, indent: &str) {
             roles.join(","),
             ports
         );
+        for (port, exit, exit_port) in state.hysteria2_relays(s) {
+            println!(
+                "{indent}  Hysteria2 relay: {port}/udp → {}:{exit_port}/udp",
+                exit.id
+            );
+        }
     }
 }
 

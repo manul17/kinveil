@@ -1391,6 +1391,42 @@ pub fn validate_state(state: &State) -> Result<()> {
         )?;
     }
 
+    let mut relay_ports = HashSet::new();
+    let mut relay_labels = HashSet::new();
+    for relay in &state.settings().hysteria2.relays {
+        let entry = state.server(&relay.entry)?;
+        let exit = state.server(&relay.exit)?;
+        let eff = state.effective_server_config(entry);
+        if entry.id == exit.id {
+            bail!("hysteria2 relay entry and exit must be different servers");
+        }
+        if !eff.has_hysteria2 || !state.effective_server_config(exit).has_hysteria2 {
+            bail!(
+                "hysteria2 relay requires Hysteria2 on both {} and {}",
+                entry.id,
+                exit.id
+            );
+        }
+        let port = relay.port.get();
+        if port == eff.hysteria2_port
+            || (eff.has_amneziawg && port == eff.amneziawg_port)
+            || !relay_ports.insert((&entry.id, port))
+        {
+            bail!(
+                "server {}: Hysteria2 relay UDP port {port} collides with another service",
+                entry.id
+            );
+        }
+        let label = format!("{} → {}", entry.label, exit.label);
+        if server_labels.contains(label.as_str()) || !relay_labels.insert(label) {
+            bail!(
+                "duplicate Hysteria2 relay profile for {} → {}",
+                entry.id,
+                exit.id
+            );
+        }
+    }
+
     // Trial-render active server configurations and subscriptions in memory.
     let empty_lists = ResolvedFirewallLists::default();
     let enabled_user_count = state.enabled_users_by_uid().len();

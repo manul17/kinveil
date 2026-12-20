@@ -152,6 +152,10 @@
 # masquerade_url = "https://www.cloudflare.com"
 # udp_idle_timeout_secs = 60
 
+# Optional IPv4 UDP relays between Hysteria2 servers. Use inventory IDs and a free entry port.
+# Example: relays = [{ entry = "edge", exit = "vpn", port = 9443 }]
+# relays = []
+
 
 [amneziawg]
 # Default enablement for AmneziaWG 3.1 unless overridden per server via `--protocols`.

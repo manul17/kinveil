@@ -24,7 +24,9 @@ pub fn render_admin_sshd_dropin(port: u16) -> String {
 pub fn render_sysctl(state: &State, server: &Server) -> String {
     let s = &state.settings().sysctl;
     let eff = state.effective_server_config(server);
-    let ip_forward = u8::from(server.enabled && eff.has_amneziawg);
+    let ip_forward = u8::from(
+        server.enabled && (eff.has_amneziawg || state.hysteria2_relays(server).next().is_some()),
+    );
     format!(
         r#"net.core.rmem_max = {rmem_max}
 net.core.wmem_max = {wmem_max}
@@ -378,31 +380,68 @@ fn render_nftables_inner(
         out.push_str(sets_block);
     }
 
-    if server.enabled && eff.has_amneziawg {
-        let awg_net = state.settings().validated_awg_subnet()?;
+    let relays: Vec<_> = state.hysteria2_relays(server).collect();
+    if !relays.is_empty() {
+        out.push_str("    chain prerouting {\n");
+        out.push_str("        type nat hook prerouting priority dstnat; policy accept;\n");
+        for &(port, exit, exit_port) in &relays {
+            let _ = writeln!(
+                out,
+                "        iifname != \"kv0\" ip daddr {} udp dport {port} counter dnat ip to {}:{exit_port}",
+                server.public_ipv4, exit.public_ipv4
+            );
+        }
+        out.push_str("    }\n");
+    }
+
+    if server.enabled && (eff.has_amneziawg || !relays.is_empty()) {
         out.push_str("    chain forward {\n");
         out.push_str("        type filter hook forward priority filter; policy drop;\n");
         out.push_str(
             "        ct state vmap { established : accept, related : accept, invalid : drop }\n",
         );
-        out.push_str(
-            "        iifname \"kv0\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
-        );
-        out.push_str(
-            "        oifname \"kv0\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
-        );
-        out.push_str("        iifname \"kv0\" oifname \"kv0\" reject\n");
-        out.push_str("        iifname \"kv0\" meta nfproto ipv6 reject\n");
-        out.push_str("        iifname \"kv0\" ip daddr @egress_blocked_v4 reject\n");
-        out.push_str("        iifname \"kv0\" accept\n");
+        if !relays.is_empty() {
+            out.push_str("        ct status dnat ip daddr @egress_blocked_v4 drop\n");
+        }
+        let relay_match = |port: u16, exit: &Server, exit_port: u16| {
+            format!(
+                "ct status dnat ip daddr {} udp dport {exit_port} ct original proto-dst {port}",
+                exit.public_ipv4
+            )
+        };
+        for &(port, exit, exit_port) in &relays {
+            let _ = writeln!(out, "        {} accept", relay_match(port, exit, exit_port));
+        }
+        if eff.has_amneziawg {
+            out.push_str(
+                "        iifname \"kv0\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+            );
+            out.push_str(
+                "        oifname \"kv0\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+            );
+            out.push_str("        iifname \"kv0\" oifname \"kv0\" reject\n");
+            out.push_str("        iifname \"kv0\" meta nfproto ipv6 reject\n");
+            out.push_str("        iifname \"kv0\" ip daddr @egress_blocked_v4 reject\n");
+            out.push_str("        iifname \"kv0\" accept\n");
+        }
         out.push_str("    }\n");
 
         out.push_str("    chain postrouting {\n");
         out.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
-        let _ = writeln!(
-            out,
-            "        iifname \"kv0\" oifname != \"kv0\" ip saddr {awg_net} masquerade"
-        );
+        for &(port, exit, exit_port) in &relays {
+            let _ = writeln!(
+                out,
+                "        {} masquerade",
+                relay_match(port, exit, exit_port)
+            );
+        }
+        if eff.has_amneziawg {
+            let awg_net = state.settings().validated_awg_subnet()?;
+            let _ = writeln!(
+                out,
+                "        iifname \"kv0\" oifname != \"kv0\" ip saddr {awg_net} masquerade"
+            );
+        }
         out.push_str("    }\n");
     }
 

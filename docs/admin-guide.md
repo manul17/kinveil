@@ -27,6 +27,21 @@ Open active ports in your VPS provider's cloud firewall before `kinveil deploy`:
 
 Disabled roles or protocols do not open ports in `table inet kinveil`.
 
+### Hysteria2 UDP relays
+
+To add an extra profile through an existing entry server, put a `relays` list in the existing `[hysteria2]` section with `kinveil config`. Use server IDs from `kinveil server list`. For example, with servers named `edge` and `vpn`, use
+
+```toml
+[hysteria2]
+relays = [{ entry = "edge", exit = "vpn", port = 9443 }]
+```
+
+Both servers must have Hysteria2 enabled. Choose a free UDP port on the entry server and allow it in the provider firewall. The entry's public IPv4 address must be assigned to the host. Kinveil enables IPv4 forwarding and uses nftables to forward that port only to the exit's direct Hysteria2 port. The exit sees the entry IP, authenticates each user and records per-user traffic. The entry records the relayed traffic in its network interface totals.
+
+Run `kinveil validate`, `kinveil deploy --dry-run`, then `kinveil deploy`. If deploying by server, update the entry before the subscription host. Happ and Throne receive an extra **Entry → Exit Hysteria2** profile with the exit's certificate pins and Salamander password. Direct profiles stay available. `kinveil check --ssh` checks forwarding and the relay rules. To verify end to end, connect with the new profile and check the public IP.
+
+Disabling either server omits the relay on the next deploy. Remove the mapping before removing either server or turning off its Hysteria2 protocol. Redeploy the entry after changing an exit's address or port.
+
 ### Port `443` Under Censorship
 
 - **Single VPS (`vpn,subscription`):** Caddy serves `HTTP/1.1` and `HTTP/2` strictly on `443/tcp`, so Hysteria2 (`443/udp`) coexists natively out of the box without proxies. Keep Caddy on `443/tcp` so client auto-refresh works on restrictive mobile/corporate networks.

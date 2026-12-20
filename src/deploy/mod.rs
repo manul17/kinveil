@@ -382,6 +382,12 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
                     s.ssh_host(),
                     s.ssh.port.get()
                 );
+                for (port, exit, exit_port) in state.hysteria2_relays(s) {
+                    println!(
+                        "    [Hysteria2 relay] {}:{port}/udp → {}:{exit_port}/udp",
+                        s.id, exit.id
+                    );
+                }
             } else {
                 println!(
                     "  [RETIRE] {} ({}, {}) enabled=false -> stop VPN/sub units and sync admin SSH key if reachable",

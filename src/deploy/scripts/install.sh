@@ -549,9 +549,10 @@ if [ -f "$STAGE/files/etc/ssh/sshd_config.d/0-00-kinveil-admin.conf" ] && grep -
     fi
 fi
 
-install_if_changed "$STAGE/files/etc/sysctl.d/90-kinveil.conf" /etc/sysctl.d/90-kinveil.conf 0644 || true
-sysctl --system >/dev/null 2>&1 || true
-sysctl -p /etc/sysctl.d/90-kinveil.conf >/dev/null
+# Stop forwarding before removing its filter. Only enable it after the new rules are live.
+if grep -qx 'net\.ipv4\.ip_forward = 0' "$STAGE/files/etc/sysctl.d/90-kinveil.conf"; then
+    sysctl -w net.ipv4.ip_forward=0 >/dev/null
+fi
 modprobe tcp_bbr >/dev/null 2>&1 || true
 if [ -f /proc/sys/net/ipv4/tcp_available_congestion_control ] && grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
     mkdir -p /etc/modules-load.d
@@ -622,6 +623,9 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 systemctl enable nftables >/dev/null 2>&1 || true
 nft -f /etc/nftables.conf
+install_if_changed "$STAGE/files/etc/sysctl.d/90-kinveil.conf" /etc/sysctl.d/90-kinveil.conf 0644 || true
+sysctl --system >/dev/null 2>&1 || true
+sysctl -p /etc/sysctl.d/90-kinveil.conf >/dev/null
 
 if [ "$HAS_SUB" -eq 1 ]; then
     install -d -m 0755 -o root -g root /var/lib/kinveil

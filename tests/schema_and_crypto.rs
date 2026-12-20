@@ -202,7 +202,13 @@ fn committed_state_v1_fixture_round_trips() {
     let plaintext =
         decrypt_bytes(fixture_bytes, "correct-horse-battery-staple").expect("decrypt fixture");
     let state = decode_state(&plaintext).expect("decode fixture");
-    assert_eq!(state.config_toml(), DEFAULT_CONFIG_TOML);
+    // An older vault keeps its original comments, even as the example gains new options.
+    let original: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(
+        state.config_toml(),
+        original["config_toml"].as_str().unwrap()
+    );
+    assert_eq!(state.settings(), &Settings::default());
     validate_state(&state).expect("validate fixture");
     validate_for_deploy(&state).expect("fixture deployable");
 }

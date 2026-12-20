@@ -13,6 +13,7 @@ use kinveil::crypto::base64_key_to_hex;
 use kinveil::deploy::remote::{
     BundleOptions, build_disabled_server_bundle, build_server_bundle, remote_stage_and_exec_cmd,
 };
+use kinveil::deploy::verify::{build_ssh_probe_script, parse_ssh_probe_output};
 use kinveil::render::ResolvedFirewallLists;
 use kinveil::render::amneziawg::{render_client_ini, render_server_uapi};
 use kinveil::render::caddy::{compile_subscription_routing, render_caddyfile};
@@ -24,6 +25,111 @@ use kinveil::render::subscriptions::{
 use kinveil::render::xray::{render_systemd_unit as render_xray_unit, render_xray_config};
 use kinveil::state::{AdminSshKey, VpnProtocol};
 use kinveil::validate::validate_state;
+
+#[test]
+fn hysteria2_relay_keeps_exit_credentials_and_only_forwards_its_udp_port() {
+    let mut state = multi_server_state();
+    let entry_only = BTreeSet::from([VpnProtocol::Hysteria2]);
+    state.servers[0].vpn.as_mut().unwrap().protocols = Some(entry_only);
+    let relays = "[hysteria2]\nrelays = [{entry='srv1', exit='srv2', port=9443}]";
+    state.set_config_toml(relays).unwrap();
+    validate_state(&state).unwrap();
+    let entry = &state.servers[0];
+    let exit = &state.servers[1];
+    let alice = state.user("alice").unwrap();
+    for variant in [SubVariant::Happ, SubVariant::Throne] {
+        let links = |id| {
+            render_subscription_lines_for_server(&state, "alice", alice, variant, Some(id)).unwrap()
+        };
+        let entry_links = links("srv1");
+        let exit_links = links("srv2");
+        let direct = exit_links
+            .iter()
+            .find(|l| l.starts_with("hysteria2://"))
+            .unwrap();
+        assert_eq!(entry_links.len(), 2);
+        assert!(entry_links[0].contains("@198.51.100.10:443?"));
+        assert!(entry_links[1].contains("@198.51.100.10:9443?"));
+        let expected = direct
+            .split_once('#')
+            .unwrap()
+            .0
+            .replace("@198.51.100.11:10444?", "@198.51.100.10:9443?");
+        assert_eq!(entry_links[1].split_once('#').unwrap().0, expected);
+        assert!(
+            entry_links[1].ends_with("#DE%20Frankfurt%20%E2%86%92%20FI%20Helsinki%20Hysteria2")
+        );
+        assert!(!exit_links.iter().any(|l| l.contains(":9443?")));
+    }
+    let nft = render_nftables_for_host(&state, entry).unwrap();
+    assert!(
+        nft.contains(
+            "ip daddr 198.51.100.10 udp dport 9443 counter dnat ip to 198.51.100.11:10444"
+        )
+    );
+    assert!(nft.contains("hook forward priority filter; policy drop;"));
+    assert!(nft.contains("ct status dnat ip daddr @egress_blocked_v4 drop"));
+    for action in ["accept", "masquerade"] {
+        assert!(nft.contains(&format!("ct status dnat ip daddr 198.51.100.11 udp dport 10444 ct original proto-dst 9443 {action}")));
+    }
+    assert!(!nft.contains("udp dport 9443 accept"));
+    assert!(!nft.contains("iifname \"kv0\" accept"));
+    assert!(render_sysctl(&state, entry).contains("ip_forward = 1"));
+    let probe = build_ssh_probe_script(&state, entry);
+    assert!(probe.contains("dnat ip to 198.51.100.11:10444"));
+    assert!(probe.contains("RELAY 9443 ok"));
+    assert!(parse_ssh_probe_output("srv1", "RELAY 9443 ok").ok);
+    assert!(!parse_ssh_probe_output("srv1", "NFT ok\nRELAY 9443 fail").ok);
+    assert!(
+        !render_nftables_for_host(&state, exit)
+            .unwrap()
+            .contains("dnat")
+    );
+    state.servers[1].enabled = false;
+    validate_state(&state).unwrap();
+    assert!(render_sysctl(&state, &state.servers[0]).contains("ip_forward = 0"));
+    assert!(
+        !render_nftables_for_host(&state, &state.servers[0])
+            .unwrap()
+            .contains("dnat")
+    );
+    let links = render_subscription_lines_for_server(
+        &state,
+        "alice",
+        state.user("alice").unwrap(),
+        SubVariant::Happ,
+        None,
+    )
+    .unwrap();
+    assert_eq!(links.len(), 1);
+}
+
+#[test]
+fn hysteria2_relay_rejects_bad_endpoints_and_udp_collisions() {
+    let mut state = multi_server_state();
+    for r in [
+        "{entry='srv1', exit='missing', port=9443}",
+        "{entry='srv1', exit='srv1', port=9443}",
+        "{entry='srv1', exit='srv2', port=443}",
+        "{entry='srv1', exit='srv2', port=7443}",
+        "{entry='srv1', exit='srv2', port=9443}, {entry='srv1', exit='srv3', port=9443}",
+    ] {
+        state
+            .set_config_toml(format!("[hysteria2]\nrelays = [{r}]"))
+            .unwrap();
+        assert!(validate_state(&state).is_err(), "{r}");
+    }
+    state
+        .set_config_toml("[hysteria2]\nrelays = [{entry='srv1', exit='srv2', port=9443}]")
+        .unwrap();
+    validate_state(&state).unwrap();
+    let nft = render_nftables_for_host(&state, &state.servers[0]).unwrap();
+    assert!(nft.contains("iifname \"kv0\" accept"));
+    assert!(nft.contains("dnat ip to 198.51.100.11:10444"));
+    state.servers[1].vpn.as_mut().unwrap().protocols =
+        Some(BTreeSet::from([VpnProtocol::AmneziaWg]));
+    assert!(validate_state(&state).is_err());
+}
 
 #[test]
 fn disabled_users_and_servers_excluded_from_renders() {

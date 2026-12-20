@@ -501,6 +501,20 @@ pub fn build_ssh_probe_script(state: &State, server: &Server) -> String {
         }
     }
 
+    // Relays use netfilter, so there is no local UDP socket for ss to inspect.
+    for (port, exit, exit_port) in state.hysteria2_relays(server) {
+        let entry_ip = server.public_ipv4;
+        let exit_ip = exit.public_ipv4;
+        let _ = writeln!(
+            script,
+            "if [ \"$(sysctl -n net.ipv4.ip_forward)\" = 1 ] && \
+             nft -nn list chain inet kinveil prerouting | grep -F 'ip daddr {entry_ip} udp dport {port} ' | grep -Fq 'dnat ip to {exit_ip}:{exit_port}' && \
+             nft -nn list chain inet kinveil forward | grep -Fq 'ip daddr {exit_ip} udp dport {exit_port} ct original proto-dst {port} accept' && \
+             nft -nn list chain inet kinveil postrouting | grep -Fq 'ip daddr {exit_ip} udp dport {exit_port} ct original proto-dst {port} masquerade'; \
+             then echo 'RELAY {port} ok'; else echo 'RELAY {port} fail'; fi"
+        );
+    }
+
     if eff.has_vless
         && let (Some((sni, _)), Some((target, _))) = (&eff.vless_sni, &eff.vless_target)
     {
@@ -541,6 +555,10 @@ pub fn parse_ssh_probe_output(server_id: &str, stdout: &str) -> CheckRow {
             ["UNIT", unit, "fail"] => failures.push(format!("{unit} inactive")),
             ["NFT", "ok"] => ok_items.push("nft:kinveil".to_owned()),
             ["NFT", "fail"] => failures.push("nftables table inet kinveil missing".to_owned()),
+            ["RELAY", port, "ok"] => ok_items.push(format!("{port}/udp(hysteria2-relay)")),
+            ["RELAY", port, "fail"] => failures.push(format!(
+                "{port}/udp Hysteria2 relay rules or IPv4 forwarding missing"
+            )),
             ["UDP", port, proto, "ok"] => ok_items.push(format!("{port}/udp({proto})")),
             ["UDP", port, proto, "fail"] => {
                 failures.push(format!("{port}/udp({proto}) not listening"));

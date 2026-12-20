@@ -180,13 +180,22 @@ pub fn render_subscription_lines_for_server(
             }
         }
 
-        // 2. Hysteria2 link
-        if eff.has_hysteria2 {
-            let hyst = &vpn.hysteria2;
+        // Only the UDP destination changes on a relay. TLS and Salamander terminate at the exit.
+        let direct =
+            eff.has_hysteria2
+                .then_some((eff.hysteria2_port, server, server.label.clone()));
+        let relays = state
+            .hysteria2_relays(server)
+            .map(|(port, exit, _)| (port, exit, format!("{} → {}", server.label, exit.label)));
+        for (port, exit, label) in direct.into_iter().chain(relays) {
+            let hyst = &exit
+                .vpn
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("server {} missing vpn block", exit.id))?
+                .hysteria2;
             let pins = parse_hysteria_cert_info(&hyst.cert_pem)?.pins;
-            let sni = server.public_ipv4.to_string();
-            let hyst_authority =
-                format_authority(&server.public_ipv4.to_string(), eff.hysteria2_port);
+            let sni = exit.public_ipv4.to_string();
+            let hyst_authority = format_authority(&server.public_ipv4.to_string(), port);
             let hyst_fields = [
                 ("alpn", hyst_cfg.alpn.join(",")),
                 ("obfs", "salamander".to_owned()),
@@ -214,7 +223,7 @@ pub fn render_subscription_lines_for_server(
                     pins.spki_sha256_b64
                 );
             }
-            let hyst_fragment = sanitize_fragment(&format!("{} Hysteria2", server.label))?;
+            let hyst_fragment = sanitize_fragment(&format!("{label} Hysteria2"))?;
             hyst_url.push('#');
             hyst_url.push_str(&hyst_fragment);
             links.push(hyst_url);

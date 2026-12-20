@@ -1096,6 +1096,27 @@ impl State {
         server.effective_config(&self.settings, self.is_subscription_server(&server.id))
     }
 
+    /// Resolve each relay to the enabled exit's direct Hysteria2 listener.
+    pub fn hysteria2_relays<'a>(
+        &'a self,
+        entry: &'a Server,
+    ) -> impl Iterator<Item = (u16, &'a Server, u16)> {
+        self.settings
+            .hysteria2
+            .relays
+            .iter()
+            .filter(move |r| entry.enabled && r.entry == entry.id)
+            .filter_map(|r| {
+                let exit = self.server(&r.exit).ok()?;
+                let eff = self.effective_server_config(exit);
+                (exit.enabled && eff.has_hysteria2).then_some((
+                    r.port.get(),
+                    exit,
+                    eff.hysteria2_port,
+                ))
+            })
+    }
+
     pub fn touch(&mut self) {
         self.revision = self.revision.saturating_add(1);
         self.updated_at = now_utc_seconds();
