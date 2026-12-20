@@ -26,12 +26,12 @@ Download a release archive (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-
 
 ```bash
 # Linux (x86_64 / aarch64):
-tar -xzf kinveil-v0.1.0-<target>.tar.gz
-./kinveil-v0.1.0-<target>/install.sh
+tar -xzf kinveil-v0.1.1-<target>.tar.gz
+./kinveil-v0.1.1-<target>/install.sh
 ```
 
 ```powershell
-# Windows (x86_64): extract kinveil-v0.1.0-x86_64-pc-windows-msvc.zip,
+# Windows (x86_64): extract kinveil-v0.1.1-x86_64-pc-windows-msvc.zip,
 # keep the bundled artifacts\ folder next to kinveil.exe, and add that folder to PATH.
 ```
 
