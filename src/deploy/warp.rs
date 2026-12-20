@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use ipnet::{Ipv4Net, Ipv6Net};
 use rand::RngExt;
 use serde::Deserialize;
 use serde_json::json;
@@ -193,18 +194,28 @@ fn resolve_warp_endpoint(
     Ok(ServerWarp::DEFAULT_ENDPOINT.to_owned())
 }
 
-fn parse_ip4_strip_prefix(raw: &str, field: &str) -> Result<Ipv4Addr> {
-    let clean = raw.trim().split('/').next().unwrap_or("").trim();
-    clean
-        .parse::<Ipv4Addr>()
-        .map_err(|_| anyhow!("invalid {field} IPv4 address '{raw}'"))
+/// Parses an IPv4 address or valid IPv4 CIDR and returns its host address.
+pub fn parse_warp_ipv4(raw: &str, field: &str) -> Result<Ipv4Addr> {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+        return Ok(ip);
+    }
+    if let Ok(net) = trimmed.parse::<Ipv4Net>() {
+        return Ok(net.addr());
+    }
+    bail!("invalid {field} IPv4 address '{raw}'")
 }
 
-fn parse_ip6_strip_prefix(raw: &str, field: &str) -> Result<Ipv6Addr> {
-    let clean = raw.trim().split('/').next().unwrap_or("").trim();
-    clean
-        .parse::<Ipv6Addr>()
-        .map_err(|_| anyhow!("invalid {field} IPv6 address '{raw}'"))
+/// Parses an IPv6 address or valid IPv6 CIDR and returns its host address.
+pub fn parse_warp_ipv6(raw: &str, field: &str) -> Result<Ipv6Addr> {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<Ipv6Addr>() {
+        return Ok(ip);
+    }
+    if let Ok(net) = trimmed.parse::<Ipv6Net>() {
+        return Ok(net.addr());
+    }
+    bail!("invalid {field} IPv6 address '{raw}'")
 }
 
 fn build_server_warp_from_responses(
@@ -245,13 +256,13 @@ fn build_server_warp_from_responses(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| anyhow!("Cloudflare WARP response missing interface IPv4 address"))?;
-    let ipv4 = parse_ip4_strip_prefix(v4_raw, "WARP interface")?;
+    let ipv4 = parse_warp_ipv4(v4_raw, "WARP interface")?;
     let ipv6 = addresses
         .v6
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| parse_ip6_strip_prefix(s, "WARP interface"))
+        .map(|s| parse_warp_ipv6(s, "WARP interface"))
         .transpose()?;
 
     Ok(ServerWarp {
@@ -510,15 +521,16 @@ pub fn parse_wgcf_profile(
                 "privatekey" => private_key = Some(SecretString::new(val)),
                 "address" => {
                     for item in val.split(',') {
-                        let ip_str = item.trim().split('/').next().unwrap_or("").trim();
-                        if ip_str.is_empty() {
+                        let trimmed = item.trim();
+                        if trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+                        if let Ok(v4) = parse_warp_ipv4(trimmed, "WireGuard profile Address") {
                             if ipv4.is_none() {
                                 ipv4 = Some(v4);
                             }
-                        } else if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
+                        } else if let Ok(v6) = parse_warp_ipv6(trimmed, "WireGuard profile Address")
+                        {
                             if ipv6.is_none() {
                                 ipv6 = Some(v6);
                             }
