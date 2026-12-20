@@ -5,6 +5,7 @@ pub mod remote;
 pub mod ssh;
 pub mod traffic;
 pub mod verify;
+pub mod warp;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -369,19 +370,26 @@ pub fn run_deploy(state: &State, opts: &DeployOptions) -> Result<()> {
                     .summary_sni()
                     .map(|sni| format!(" sni={sni}"))
                     .unwrap_or_default();
+                let warp_note = if eff.has_warp { " warp=on" } else { "" };
                 let traffic_note = if eff.has_traffic { " traffic=on" } else { "" };
                 println!(
-                    "  [DEPLOY] {} ({}, {}) roles=[{}] ports=[{}]{}{} ssh={}:{}",
+                    "  [DEPLOY] {} ({}, {}) roles=[{}] ports=[{}]{}{}{} ssh={}:{}",
                     s.id,
                     s.label,
                     s.public_ipv4,
                     roles.join(","),
                     ports,
                     sni_note,
+                    warp_note,
                     traffic_note,
                     s.ssh_host(),
                     s.ssh.port.get()
                 );
+                if eff.has_warp
+                    && let Some(warp) = s.vpn.as_ref().and_then(|v| v.warp.as_ref())
+                {
+                    println!("    [WARP] outbound wireguard -> {}", warp.endpoint);
+                }
                 for (port, exit, exit_port) in state.hysteria2_relays(s) {
                     println!(
                         "    [Hysteria2 relay] {}:{port}/udp → {}:{exit_port}/udp",

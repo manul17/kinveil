@@ -959,7 +959,9 @@ EOF
 {
     "stat": [
         { "name": "user>>>uid-1:vless>>>traffic>>>uplink", "value": 1000 },
-        { "name": "user>>>uid-1:vless>>>traffic>>>downlink", "value": 5000 }
+        { "name": "user>>>uid-1:vless:warp>>>traffic>>>uplink", "value": 250 },
+        { "name": "user>>>uid-1:vless>>>traffic>>>downlink", "value": 5000 },
+        { "name": "user>>>uid-2:hysteria2:warp>>>traffic>>>downlink", "value": 400 }
     ]
 }
 EOF
@@ -1077,8 +1079,8 @@ esac"#,
         fs::read_to_string(&day_tsv).unwrap(),
         "nic\t500\t2500\n\
          uid\t1\tamneziawg\t1750000000500\t200\n\
-         uid\t1\tvless\t2500000001000\t5000\n\
-         uid\t2\thysteria2\t0\t1500\n\
+         uid\t1\tvless\t2500000001250\t5000\n\
+         uid\t2\thysteria2\t0\t1900\n\
          uid\t2\tssh-forwarding\t300\t500\n"
     );
 
@@ -1088,8 +1090,8 @@ esac"#,
         fs::read_to_string(&day_tsv).unwrap(),
         "nic\t800\t3200\n\
          uid\t1\tamneziawg\t1750000000500\t200\n\
-         uid\t1\tvless\t2500000001000\t5000\n\
-         uid\t2\thysteria2\t0\t1500\n\
+         uid\t1\tvless\t2500000001250\t5000\n\
+         uid\t2\thysteria2\t0\t1900\n\
          uid\t2\tssh-forwarding\t300\t500\n"
     );
 }

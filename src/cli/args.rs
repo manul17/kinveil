@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::state::{ServerRole, VpnProtocol};
+use crate::state::{ServerRole, ServerWarp, VpnProtocol};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -418,6 +418,11 @@ pub enum ServerCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Manage Cloudflare WARP WireGuard outbound profile on a server
+    Warp {
+        #[command(subcommand)]
+        action: ServerWarpCommand,
+    },
     /// Remove one or more servers from state
     Remove {
         /// Server ID(s)
@@ -429,6 +434,122 @@ pub enum ServerCommand {
         /// Transient local OpenSSH private key override when using --wipe (not saved in state.enc)
         #[arg(long, value_name = "PATH", requires = "wipe")]
         ssh_key: Option<PathBuf>,
+        /// Skip interactive confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ServerWarpCommand {
+    /// Register a fresh Cloudflare WARP WireGuard profile and store it encrypted in state.enc
+    Register {
+        /// Server ID
+        id: String,
+        /// Register via curl over pinned SSH on the target server (private key stays local)
+        #[arg(long)]
+        via_ssh: bool,
+        /// Transient local OpenSSH private key override when using --via-ssh (not saved in state.enc)
+        #[arg(long, value_name = "PATH", requires = "via_ssh")]
+        ssh_key: Option<PathBuf>,
+        /// Override WARP WireGuard peer endpoint (host:port, defaults to registered IPv4 endpoint)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// WireGuard tunnel MTU (1280..=1500)
+        #[arg(long, default_value_t = ServerWarp::DEFAULT_MTU)]
+        mtu: u16,
+        /// Overwrite existing WARP credentials on this server
+        #[arg(long)]
+        force: bool,
+    },
+    /// Import an existing wgcf / WireGuard profile file into state.enc
+    Import {
+        /// Server ID
+        id: String,
+        /// Path to a wgcf-profile.conf / WireGuard INI file
+        path: PathBuf,
+        /// Override 3-byte WARP reserved header field (comma-separated, e.g. 12,34,56)
+        #[arg(long)]
+        reserved: Option<String>,
+        /// Override WARP WireGuard peer endpoint (host:port)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Override WireGuard tunnel MTU (1280..=1500)
+        #[arg(long)]
+        mtu: Option<u16>,
+        /// Store credentials in disabled state initially
+        #[arg(long)]
+        disabled: bool,
+        /// Overwrite existing WARP credentials on this server
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manually configure WARP WireGuard credentials (prompts securely for private key)
+    Set {
+        /// Server ID
+        id: String,
+        /// Assigned WARP tunnel IPv4 address (e.g. 172.16.0.2)
+        #[arg(long)]
+        ipv4: String,
+        /// Optional assigned WARP tunnel IPv6 address (e.g. 2606:4700:110::2)
+        #[arg(long)]
+        ipv6: Option<String>,
+        /// Cloudflare WARP peer WireGuard public key (standard base64)
+        #[arg(long, default_value = ServerWarp::DEFAULT_PEER_PUBLIC_KEY)]
+        peer_public_key: String,
+        /// WARP WireGuard peer endpoint (host:port)
+        #[arg(long, default_value = ServerWarp::DEFAULT_ENDPOINT)]
+        endpoint: String,
+        /// 3-byte WARP reserved header field (comma-separated, e.g. 12,34,56)
+        #[arg(long, default_value = "0,0,0")]
+        reserved: String,
+        /// WireGuard tunnel MTU (1280..=1500)
+        #[arg(long, default_value_t = ServerWarp::DEFAULT_MTU)]
+        mtu: u16,
+        /// Store credentials in disabled state initially
+        #[arg(long)]
+        disabled: bool,
+        /// Overwrite existing WARP credentials on this server
+        #[arg(long)]
+        force: bool,
+    },
+    /// Update WARP endpoint, MTU, reserved bytes, or tunnel addresses without re-registering
+    Update {
+        /// Server ID
+        id: String,
+        /// Updated WARP WireGuard peer endpoint (host:port)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Updated WireGuard tunnel MTU (1280..=1500)
+        #[arg(long)]
+        mtu: Option<u16>,
+        /// Updated 3-byte WARP reserved header field (comma-separated, e.g. 12,34,56)
+        #[arg(long)]
+        reserved: Option<String>,
+        /// Updated WARP tunnel IPv4 address
+        #[arg(long)]
+        ipv4: Option<String>,
+        /// Updated WARP tunnel IPv6 address
+        #[arg(long, conflicts_with = "clear_ipv6")]
+        ipv6: Option<String>,
+        /// Remove the WARP tunnel IPv6 address (IPv4-only inside WARP)
+        #[arg(long, conflicts_with = "ipv6")]
+        clear_ipv6: bool,
+    },
+    /// Enable an already-configured WARP profile on a server
+    Enable {
+        /// Server ID
+        id: String,
+    },
+    /// Disable WARP on a server while retaining its encrypted credentials in state.enc
+    Disable {
+        /// Server ID
+        id: String,
+    },
+    /// Permanently remove WARP credentials from a server
+    Remove {
+        /// Server ID
+        id: String,
         /// Skip interactive confirmation prompt
         #[arg(long, short = 'y')]
         yes: bool,

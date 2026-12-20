@@ -25,12 +25,12 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::crypto::{
-    derive_ed25519_public_without_comment, derive_x25519_public_awg, derive_x25519_public_reality,
-    ed25519_fingerprint_from_private, generate_awg_obfuscation_for, generate_awg_psk,
-    generate_hysteria_self_signed_cert, generate_openssh_ed25519, generate_salamander_password,
-    generate_spider_x, generate_token, generate_uuid_v4, generate_x25519_awg_private_key,
-    generate_x25519_reality_private_key, generate_xhttp_path,
-    normalize_unencrypted_ed25519_private_key, random_hex,
+    derive_ed25519_public_without_comment, derive_warp_hysteria2_auth, derive_warp_vless_uuid,
+    derive_x25519_public_awg, derive_x25519_public_reality, ed25519_fingerprint_from_private,
+    generate_awg_obfuscation_for, generate_awg_psk, generate_hysteria_self_signed_cert,
+    generate_openssh_ed25519, generate_salamander_password, generate_spider_x, generate_token,
+    generate_uuid_v4, generate_x25519_awg_private_key, generate_x25519_reality_private_key,
+    generate_xhttp_path, normalize_unencrypted_ed25519_private_key, random_hex,
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -307,6 +307,14 @@ impl User {
     pub fn ssh_public_key(&self) -> Result<String> {
         derive_ed25519_public_without_comment(self.ssh_forwarding.private_key.as_str())
     }
+
+    pub fn warp_hysteria2_auth(&self) -> SecretString {
+        derive_warp_hysteria2_auth(self.hysteria2.auth.as_str())
+    }
+
+    pub fn warp_vless_uuid(&self) -> SecretString {
+        derive_warp_vless_uuid(self.vless.uuid.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +440,7 @@ pub struct EffectiveServerConfig {
     pub has_vless: bool,
     pub has_hysteria2: bool,
     pub has_xray: bool,
+    pub has_warp: bool,
     pub has_amneziawg: bool,
     pub has_ssh_forwarding: bool,
     pub has_any_vpn_protocol: bool,
@@ -529,6 +538,12 @@ impl Server {
         let has_hysteria2 =
             has_vpn && proto_enabled(VpnProtocol::Hysteria2, settings.hysteria2.enabled);
         let has_xray = has_vless || has_hysteria2;
+        let has_warp = has_xray
+            && self
+                .vpn
+                .as_ref()
+                .and_then(|v| v.warp.as_ref())
+                .is_some_and(|w| w.enabled);
         let has_amneziawg =
             has_vpn && proto_enabled(VpnProtocol::AmneziaWg, settings.amneziawg.enabled);
         let has_ssh_forwarding =
@@ -712,6 +727,7 @@ impl Server {
             has_vless,
             has_hysteria2,
             has_xray,
+            has_warp,
             has_amneziawg,
             has_ssh_forwarding,
             has_any_vpn_protocol,
@@ -828,6 +844,8 @@ pub struct ServerVpn {
     pub hysteria2: ServerHysteria2,
     pub amneziawg: ServerAmneziaWg,
     pub ssh_forwarding: ServerSshForwarding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<ServerWarp>,
 }
 
 impl ServerVpn {
@@ -888,6 +906,7 @@ impl ServerVpn {
                 obfuscation: generate_awg_obfuscation_for(obf_overrides),
             },
             ssh_forwarding,
+            warp: None,
         })
     }
 }
@@ -964,6 +983,31 @@ pub struct AwgObfuscation {
     pub i5: Option<String>,
     pub header_protection_key: SecretString,
     pub content_padding_addition: IntOrRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerWarp {
+    pub enabled: bool,
+    pub private_key: SecretString,
+    pub peer_public_key: String,
+    pub endpoint: String,
+    pub ipv4: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<Ipv6Addr>,
+    pub reserved: [u8; 3],
+    pub mtu: u16,
+}
+
+impl ServerWarp {
+    pub const DEFAULT_ENDPOINT: &'static str = "162.159.192.1:2408";
+    pub const DEFAULT_PEER_PUBLIC_KEY: &'static str =
+        "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
+    pub const DEFAULT_MTU: u16 = 1280;
+
+    pub fn public_key(&self) -> Result<String> {
+        derive_x25519_public_awg(self.private_key.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

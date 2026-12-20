@@ -29,9 +29,12 @@ use kinveil::deploy::verify::{
     build_ssh_probe_script, collect_expected_tcp_ports, parse_ssh_probe_output,
     resolve_pinned_https_uri,
 };
+use kinveil::deploy::warp::{
+    decode_warp_client_id, parse_warp_reserved_csv, parse_wgcf_profile, register_warp_with_base,
+};
 use kinveil::state::{
     CloudflareConfig, FirewallSettings, FirewallXraySettings, SecretString, Server, ServerSsh,
-    SubscriptionConfig, VpnProtocol, now_utc_seconds,
+    ServerWarp, SubscriptionConfig, VpnProtocol, now_utc_seconds,
 };
 
 fn ensure_xray_test(
@@ -1032,6 +1035,134 @@ fn cloudflare_dns_sync_handles_create_noop_patch_dedup_delete_and_errors() {
         err4.to_string().contains("9109: Invalid access token"),
         "{err4}"
     );
+}
+
+fn spawn_mock_warp_server(
+    responses: Vec<(&'static str, &'static str)>,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock WARP server");
+    let addr = listener.local_addr().expect("mock WARP local_addr");
+    let handle = thread::spawn(move || {
+        let mut seen = Vec::with_capacity(responses.len());
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept WARP request");
+            let mut buf = Vec::with_capacity(1024);
+            let mut chunk = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16384 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            seen.push(String::from_utf8_lossy(&buf).into_owned());
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write WARP resp");
+            stream.flush().expect("flush WARP resp");
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.read(&mut chunk);
+        }
+        seen
+    });
+    (format!("http://{addr}/v0a5641"), handle)
+}
+
+#[test]
+fn warp_register_with_mock_api_and_wgcf_import_round_trip() {
+    // 1. Registration POST + PATCH enable flow against local mock Cloudflare client API.
+    // "DCg4" base64 decodes to [12, 40, 56].
+    let (base, handle) = spawn_mock_warp_server(vec![
+        (
+            "200 OK",
+            r#"{
+                "id": "dev-1234",
+                "token": "tok-secret-abc",
+                "warp_enabled": false,
+                "config": {
+                    "client_id": "DCg4",
+                    "peers": [{
+                        "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                        "endpoint": {
+                            "v4": "162.159.192.1:0",
+                            "host": "engage.cloudflareclient.com:2408"
+                        }
+                    }],
+                    "interface": {
+                        "addresses": {
+                            "v4": "172.16.0.2",
+                            "v6": "2606:4700:110:8bd5::2"
+                        }
+                    }
+                }
+            }"#,
+        ),
+        (
+            "200 OK",
+            r#"{
+                "id": "dev-1234",
+                "warp_enabled": true
+            }"#,
+        ),
+    ]);
+    let warp = register_warp_with_base(&base, false, None, 1280).unwrap();
+    let reqs = handle.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].starts_with("POST /v0a5641/reg "), "{}", reqs[0]);
+    assert!(
+        reqs[0].to_ascii_lowercase().contains("cf-client-version:"),
+        "{}",
+        reqs[0]
+    );
+    assert!(
+        reqs[1].starts_with("PATCH /v0a5641/reg/dev-1234 "),
+        "{}",
+        reqs[1]
+    );
+    assert!(
+        reqs[1]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok-secret-abc"),
+        "{}",
+        reqs[1]
+    );
+    assert!(warp.enabled);
+    assert_eq!(warp.endpoint, "162.159.192.1:2408");
+    assert_eq!(warp.ipv4, Ipv4Addr::new(172, 16, 0, 2));
+    assert_eq!(warp.ipv6, Some("2606:4700:110:8bd5::2".parse().unwrap()));
+    assert_eq!(warp.reserved, [12, 40, 56]);
+    assert_eq!(warp.mtu, 1280);
+    assert!(warp.public_key().is_ok());
+
+    // 2. Helper parsers and wgcf-profile.conf import.
+    assert_eq!(decode_warp_client_id("DCg4").unwrap(), [12, 40, 56]);
+    assert_eq!(parse_warp_reserved_csv("12, 40, 56").unwrap(), [12, 40, 56]);
+    assert!(parse_warp_reserved_csv("1,2").is_err());
+    assert!(parse_warp_reserved_csv("1,2,256").is_err());
+
+    let wgcf_ini = format!(
+        "[Interface]\n\
+         PrivateKey = {}\n\
+         Address = 172.16.0.2/32\n\
+         Address = 2606:4700:110:8bd5::2/128\n\
+         MTU = 1320\n\
+         Reserved = 91, 136, 82\n\
+         [Peer]\n\
+         PublicKey = {}\n\
+         Endpoint = engage.cloudflareclient.com:2408\n",
+        warp.private_key.as_str(),
+        ServerWarp::DEFAULT_PEER_PUBLIC_KEY
+    );
+    let imported = parse_wgcf_profile(&wgcf_ini, None, None, None, true).unwrap();
+    assert_eq!(imported.ipv4, Ipv4Addr::new(172, 16, 0, 2));
+    assert_eq!(
+        imported.ipv6,
+        Some("2606:4700:110:8bd5::2".parse().unwrap())
+    );
+    assert_eq!(imported.mtu, 1320);
+    assert_eq!(imported.reserved, [91, 136, 82]);
+    assert_eq!(imported.endpoint, "engage.cloudflareclient.com:2408");
 }
 
 #[test]

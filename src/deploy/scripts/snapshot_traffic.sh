@@ -147,7 +147,7 @@ if [ -x "$XRAY_BIN" ] && [ -S "$XRAY_SOCK" ]; then
             val = $0
             sub(/^.*"value"[[:space:]]*:[[:space:]]*"?/, "", val)
             sub(/[^0-9].*$/, "", val)
-            if (name ~ /^user>>>uid-[0-9]+:(vless|hysteria2)>>>traffic>>>(uplink|downlink)$/ && val ~ /^[0-9]+$/) {
+            if (name ~ /^user>>>uid-[0-9]+:(vless|hysteria2)(:warp)?>>>traffic>>>(uplink|downlink)$/ && val ~ /^[0-9]+$/) {
                 split(name, parts, ">>>")
                 tag = parts[2]
                 dir = parts[4]

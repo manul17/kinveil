@@ -272,6 +272,7 @@ fn deterministic_state() -> State {
                     port: None,
                     host_private_key: SecretString::new(SRV1_SSH_PRIV),
                 },
+                warp: None,
             }),
         },
         Server {
@@ -319,6 +320,7 @@ fn deterministic_state() -> State {
                     port: None,
                     host_private_key: SecretString::new(SRV2_SSH_PRIV),
                 },
+                warp: None,
             }),
         },
         Server {

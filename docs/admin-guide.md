@@ -42,6 +42,25 @@ Run `kinveil validate`, `kinveil deploy --dry-run`, then `kinveil deploy`. If de
 
 Disabling either server omits the relay on the next deploy. Remove the mapping before removing either server or turning off its Hysteria2 protocol. Redeploy the entry after changing an exit's address or port.
 
+### Cloudflare WARP outbound profiles
+
+To add a separate **`<Server> → WARP`** profile on any Xray-enabled (`hysteria2` and/or `vless`) VPS without opening extra firewall ports or installing `warp-cli`, register or import a Cloudflare WARP WireGuard profile into `state.enc`:
+
+```bash
+kinveil server warp register <id>                 # registers anonymously via api.cloudflareclient.com
+kinveil server warp register <id> --via-ssh       # registers via curl on the VPS (private key stays local)
+kinveil server warp import <id> wgcf-profile.conf # import an existing wgcf / WARP+ WireGuard file
+kinveil server warp set <id> --ipv4 172.16.0.2 --reserved 12,34,56  # manual entry (prompts for private key)
+kinveil server warp update <id> --endpoint 162.159.193.1:2408 --mtu 1280
+kinveil server warp disable <id>                  # keep credentials, remove WARP profile on next deploy
+kinveil server warp enable <id>
+kinveil server warp remove <id> [-y]
+```
+
+WARP registration uses Cloudflare's client endpoint (`api.cloudflareclient.com`), not a Cloudflare DNS API token. On the VPS, Xray-core runs its built-in userspace WireGuard outbound (`noKernelTun: true`) under the unprivileged `kinveil` account and reuses the server's existing Hysteria2/VLESS ports with an independent derived per-user credential so clients receive an extra **`<Server> → WARP Hysteria2`** (and/or VLESS) profile alongside direct profiles. All Xray egress block rules (`block_bittorrent`, `block_countries`, `block_domains`, `block_cidrs`, and private/SSRF CIDRs) run before the WARP route (`routing.domainStrategy = "IPOnDemand"`), and per-user `--traffic` accounting automatically includes WARP traffic. Note that kernel-only `firewall.block_ip_lists` cannot inspect destinations inside the encrypted WARP tunnel.
+
+Run `kinveil deploy` to push the updated Xray config and subscriptions, then `kinveil check --ssh` to verify the live WARP outbound.
+
 ### Port `443` Under Censorship
 
 - **Single VPS (`vpn,subscription`):** Caddy serves `HTTP/1.1` and `HTTP/2` strictly on `443/tcp`, so Hysteria2 (`443/udp`) coexists natively out of the box without proxies. Keep Caddy on `443/tcp` so client auto-refresh works on restrictive mobile/corporate networks.
@@ -120,6 +139,7 @@ kinveil server update <id> --rename nl1           # or --clear-ssh-host / --clea
 kinveil server update <id> --protocols hysteria2,ssh-forwarding    # override config.toml protocol defaults (or --clear-protocols)
 kinveil server update <id> --traffic              # enable per-server traffic accounting (--no-traffic disables & wipes)
 kinveil server rotate <id> --all                  # or --vless / --hysteria2 / --amneziawg / --ssh-forwarding
+kinveil server warp register <id> [--via-ssh]     # or import / set / update / enable / disable / remove
 kinveil server ssh <id> [--ssh-key <path>] [-- <command>...]  # interactive admin SSH shell or remote command
 kinveil server disable <id1> <id2>                # or enable / remove [--wipe] [--ssh-key <path>] [-y]
 ```

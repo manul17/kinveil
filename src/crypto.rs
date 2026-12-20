@@ -81,6 +81,10 @@ pub fn generate_uuid_v4() -> SecretString {
     rand::rng().fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
+    format_uuid_bytes(b)
+}
+
+fn format_uuid_bytes(b: [u8; 16]) -> SecretString {
     SecretString::new(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0],
@@ -100,6 +104,30 @@ pub fn generate_uuid_v4() -> SecretString {
         b[14],
         b[15]
     ))
+}
+
+/// Deterministically derives an independent URL-safe Hysteria2 auth secret for WARP profiles.
+pub fn derive_warp_hysteria2_auth(auth: &str) -> SecretString {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kinveil-hysteria2-warp-v1\0");
+    hasher.update(auth.as_bytes());
+    let mut digest = Zeroizing::new([0u8; 32]);
+    digest.copy_from_slice(&hasher.finalize());
+    SecretString::new(URL_SAFE_NO_PAD.encode(&digest[..24]))
+}
+
+/// Deterministically derives an independent RFC 4122 UUID for VLESS WARP profiles.
+pub fn derive_warp_vless_uuid(uuid: &str) -> SecretString {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kinveil-vless-warp-v1\0");
+    hasher.update(uuid.to_ascii_lowercase().as_bytes());
+    let mut digest = Zeroizing::new([0u8; 32]);
+    digest.copy_from_slice(&hasher.finalize());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format_uuid_bytes(b)
 }
 
 pub fn generate_spider_x() -> String {

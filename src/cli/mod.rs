@@ -181,13 +181,14 @@ pub(crate) fn print_servers_section(state: &State, indent: &str) {
             .summary_sni()
             .map(|sni| format!(" sni={sni}"))
             .unwrap_or_default();
+        let warp_suffix = if eff.has_warp { " warp=on" } else { "" };
         let traffic_suffix = if eff.has_traffic { " traffic=on" } else { "" };
         let note_suffix = match &s.note {
             Some(note) => format!(" note={note:?}"),
             None => String::new(),
         };
         println!(
-            "{indent}- {} ({}) [{}] ipv4={} ipv6={} ssh={}@{}:{} roles=[{}] ports=[{}]{sni_suffix}{traffic_suffix}{note_suffix}",
+            "{indent}- {} ({}) [{}] ipv4={} ipv6={} ssh={}@{}:{} roles=[{}] ports=[{}]{sni_suffix}{warp_suffix}{traffic_suffix}{note_suffix}",
             s.id,
             s.label,
             if s.enabled { "enabled" } else { "disabled" },

@@ -1923,3 +1923,223 @@ fn cli_users_rotation_sharing_and_export() {
             .is_empty()
     );
 }
+
+#[test]
+fn server_warp_cli_set_import_update_toggle_and_remove_workflow() {
+    let (tmp, home_dir) = setup_env("cli-warp-");
+    let state_path = tmp.path.join("state.enc");
+    let pass = "correct-horse-battery-staple";
+
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["init", "--domain", "sub.example.com"],
+    );
+    let (_, host_pub) = generate_openssh_ed25519("host").unwrap();
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "add",
+            "203.0.113.10",
+            "--id",
+            "md1",
+            "--label",
+            "Moldova",
+            "--protocols",
+            "hysteria2",
+            "--ssh-host-key",
+            &host_pub,
+        ],
+    );
+    run_kinveil_ok(&state_path, &home_dir, &[pass], &["user", "add", "alice"]);
+
+    let warp_priv = kinveil::crypto::generate_x25519_awg_private_key();
+    let warp_pub = kinveil::crypto::derive_x25519_public_awg(warp_priv.as_str()).unwrap();
+    // 1. Manual `server warp set` (reads private key securely from second passphrase-fd line).
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass, warp_priv.as_str()],
+        &[
+            "server",
+            "warp",
+            "set",
+            "md1",
+            "--ipv4",
+            "172.16.0.2",
+            "--ipv6",
+            "2606:4700:110::2",
+            "--reserved",
+            "12,34,56",
+        ],
+    );
+    let show_out = run_kinveil_ok(&state_path, &home_dir, &[pass], &["server", "show", "md1"]);
+    assert!(
+        show_out.contains("WARP:        active (endpoint=162.159.192.1:2408"),
+        "{show_out}"
+    );
+    assert!(show_out.contains(&warp_pub));
+    assert!(!show_out.contains(warp_priv.as_str()));
+
+    let list_out = run_kinveil_ok(&state_path, &home_dir, &[pass], &["server", "list"]);
+    assert!(list_out.contains("warp=on"), "{list_out}");
+
+    let dry_out = run_kinveil_ok(&state_path, &home_dir, &[pass], &["deploy", "--dry-run"]);
+    assert!(
+        dry_out.contains("[WARP] outbound wireguard -> 162.159.192.1:2408"),
+        "{dry_out}"
+    );
+
+    let export_out = run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["user", "export", "alice", "--format", "urls"],
+    );
+    assert!(export_out.contains("#Moldova%20Hysteria2"), "{export_out}");
+    assert!(
+        export_out.contains("#Moldova%20%E2%86%92%20WARP%20Hysteria2"),
+        "{export_out}"
+    );
+
+    // 2. Update endpoint/MTU/clear IPv6, disable & re-enable.
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "warp",
+            "update",
+            "md1",
+            "--endpoint",
+            "162.159.193.1:2408",
+            "--mtu",
+            "1320",
+            "--clear-ipv6",
+        ],
+    );
+    let st = read_encrypted_file(&state_path, pass).unwrap();
+    let w = st
+        .server("md1")
+        .unwrap()
+        .vpn
+        .as_ref()
+        .unwrap()
+        .warp
+        .as_ref()
+        .unwrap();
+    assert_eq!(w.endpoint, "162.159.193.1:2408");
+    assert_eq!(w.mtu, 1320);
+    assert!(w.ipv6.is_none());
+
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["server", "warp", "disable", "md1"],
+    );
+    let export_off = run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["user", "export", "alice", "--format", "urls"],
+    );
+    assert!(!export_off.contains("WARP"));
+
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["server", "warp", "enable", "md1"],
+    );
+
+    // 3. Import wgcf profile with --force.
+    let wgcf_path = tmp.path.join("wgcf-profile.conf");
+    let warp_priv_2 = kinveil::crypto::generate_x25519_awg_private_key();
+    fs::write(
+        &wgcf_path,
+        format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 172.16.0.2/32, 2606:4700:110::9/128\nMTU = 1280\n\
+             [Peer]\nPublicKey = {}\nEndpoint = engage.cloudflareclient.com:2408\n",
+            warp_priv_2.as_str(),
+            kinveil::state::ServerWarp::DEFAULT_PEER_PUBLIC_KEY
+        ),
+    )
+    .unwrap();
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &[
+                "server",
+                "warp",
+                "import",
+                "md1",
+                wgcf_path.to_str().unwrap()
+            ],
+        )
+        .status
+        .success()
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &[
+            "server",
+            "warp",
+            "import",
+            "md1",
+            wgcf_path.to_str().unwrap(),
+            "--reserved",
+            "9,8,7",
+            "--force",
+        ],
+    );
+    let st2 = read_encrypted_file(&state_path, pass).unwrap();
+    let w2 = st2
+        .server("md1")
+        .unwrap()
+        .vpn
+        .as_ref()
+        .unwrap()
+        .warp
+        .as_ref()
+        .unwrap();
+    assert_eq!(w2.reserved, [9, 8, 7]);
+    assert_eq!(w2.endpoint, "engage.cloudflareclient.com:2408");
+
+    // 4. Remove WARP requires --yes non-interactively.
+    assert!(
+        !run_kinveil(
+            &state_path,
+            &home_dir,
+            &[pass],
+            &["server", "warp", "remove", "md1"],
+        )
+        .status
+        .success()
+    );
+    run_kinveil_ok(
+        &state_path,
+        &home_dir,
+        &[pass],
+        &["server", "warp", "remove", "md1", "--yes"],
+    );
+    let st3 = read_encrypted_file(&state_path, pass).unwrap();
+    assert!(
+        st3.server("md1")
+            .unwrap()
+            .vpn
+            .as_ref()
+            .unwrap()
+            .warp
+            .is_none()
+    );
+}

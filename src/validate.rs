@@ -18,7 +18,8 @@ use crate::render::subscriptions::{SubVariant, render_subscription_body};
 use crate::render::traffic::render_traffic_users_conf;
 use crate::render::xray::render_xray_config;
 use crate::state::{
-    ArtifactPin, AwgObfuscation, IntOrRange, SCHEMA_VERSION, Server, State, parse_range_u32,
+    ArtifactPin, AwgObfuscation, IntOrRange, SCHEMA_VERSION, Server, ServerWarp, State,
+    parse_range_u32,
 };
 
 fn is_numeric_or_hex_tld(label: &str) -> bool {
@@ -664,7 +665,7 @@ fn validate_vless_sni_value(state: &State, sni: &str, field: &str) -> Result<()>
     Ok(())
 }
 
-fn validate_vless_target_value(state: &State, target: &str, field: &str) -> Result<()> {
+fn validate_external_target_value(state: &State, target: &str, field: &str) -> Result<()> {
     let target_host = parse_target_host(target, field)?;
     if target_host.eq_ignore_ascii_case(&state.subscription.domain) {
         bail!(
@@ -687,6 +688,65 @@ fn validate_vless_target_value(state: &State, target: &str, field: &str) -> Resu
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_vless_target_value(state: &State, target: &str, field: &str) -> Result<()> {
+    validate_external_target_value(state, target, field)
+}
+
+fn validate_server_warp(
+    state: &State,
+    server: &Server,
+    has_xray: bool,
+    warp: &ServerWarp,
+) -> Result<()> {
+    let scope = format!("server.{}.vpn.warp", server.id);
+    if warp.enabled && !has_xray {
+        bail!(
+            "server {}: WARP is enabled, which requires at least one active Xray protocol (vless or hysteria2)",
+            server.id
+        );
+    }
+    let own_pub = warp
+        .public_key()
+        .map_err(|_| anyhow!("server {}: invalid WARP WireGuard private key", server.id))?;
+    decode_32byte_nonzero_standard_b64(&warp.peer_public_key)
+        .map_err(|e| anyhow!("server {}: invalid WARP peer_public_key: {e}", server.id))?;
+    if warp.peer_public_key == own_pub {
+        bail!(
+            "server {}: WARP peer_public_key must differ from the client public key",
+            server.id
+        );
+    }
+    validate_external_target_value(state, &warp.endpoint, &format!("{scope}.endpoint"))?;
+    let o = warp.ipv4.octets();
+    if warp.ipv4.is_unspecified()
+        || o[0] == 0
+        || warp.ipv4.is_loopback()
+        || warp.ipv4.is_link_local()
+        || warp.ipv4.is_multicast()
+        || warp.ipv4.is_broadcast()
+        || o[0] >= 240
+    {
+        bail!(
+            "server {}: invalid WARP tunnel ipv4 {}",
+            server.id,
+            warp.ipv4
+        );
+    }
+    if let Some(ip6) = warp.ipv6
+        && (ip6.is_unspecified()
+            || ip6.is_loopback()
+            || ip6.is_multicast()
+            || ip6.to_ipv4_mapped().is_some()
+            || (ip6.segments()[0] & 0xFFC0) == 0xFE80)
+    {
+        bail!("server {}: invalid WARP tunnel ipv6 {ip6}", server.id);
+    }
+    if !(1280..=1500).contains(&warp.mtu) {
+        bail!("server {}: WARP mtu must be in 1280..=1500", server.id);
     }
     Ok(())
 }
@@ -1220,6 +1280,10 @@ fn validate_server(
                 server.id
             );
         }
+
+        if let Some(ref warp) = vpn.warp {
+            validate_server_warp(state, server, eff.has_xray, warp)?;
+        }
     }
 
     Ok(())
@@ -1319,6 +1383,10 @@ pub fn validate_state(state: &State) -> Result<()> {
         {
             bail!("invalid or duplicate VLESS UUID for uid {}", user.uid);
         }
+        let warp_uuid = user.warp_vless_uuid();
+        if !uuids.insert(warp_uuid.to_ascii_lowercase()) {
+            bail!("derived WARP VLESS UUID collision for uid {}", user.uid);
+        }
         validate_url_path(
             &user.vless.spider_x,
             &format!("users.{name}.vless.spider_x"),
@@ -1327,12 +1395,16 @@ pub fn validate_state(state: &State) -> Result<()> {
         let auth = user.hysteria2.auth.as_str();
         if auth.len() < 8
             || auth.chars().any(|c| c.is_whitespace() || c.is_control())
-            || !hyst_auths.insert(auth)
+            || !hyst_auths.insert(auth.to_owned())
         {
             bail!(
                 "invalid or duplicate Hysteria2 auth credential for uid {}",
                 user.uid
             );
+        }
+        let warp_auth = user.warp_hysteria2_auth();
+        if !hyst_auths.insert(warp_auth.as_str().to_owned()) {
+            bail!("derived WARP Hysteria2 auth collision for uid {}", user.uid);
         }
 
         let awg_pub = user
@@ -1424,6 +1496,17 @@ pub fn validate_state(state: &State) -> Result<()> {
                 entry.id,
                 exit.id
             );
+        }
+    }
+    for server in &state.servers {
+        if state.effective_server_config(server).has_warp {
+            let warp_label = format!("{} → WARP", server.label);
+            if server_labels.contains(warp_label.as_str()) || relay_labels.contains(&warp_label) {
+                bail!(
+                    "server {}: WARP profile label '{warp_label}' collides with another server or relay label",
+                    server.id
+                );
+            }
         }
     }
 

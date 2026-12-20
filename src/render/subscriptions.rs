@@ -137,57 +137,81 @@ pub fn render_subscription_lines_for_server(
                 .unwrap_or("");
             let xmux_val = vless_cfg.xmux.to_xray_json();
 
-            for mode in vless_modes {
-                let mut extra_map = Map::new();
-                extra_map.insert("mode".to_owned(), Value::String(mode.to_owned()));
-                extra_map.insert(
-                    "xPaddingBytes".to_owned(),
-                    Value::String(vless_cfg.xhttp.padding_bytes.clone()),
-                );
-                extra_map.insert("xmux".to_owned(), xmux_val.clone());
-                let extra_json = serde_json::to_string(&Value::Object(extra_map))?;
+            let mut vless_profiles = vec![(user.vless.uuid.clone(), server.label.clone())];
+            if eff.has_warp {
+                vless_profiles.push((user.warp_vless_uuid(), format!("{} → WARP", server.label)));
+            }
+            for (uuid, label) in vless_profiles {
+                for &mode in &vless_modes {
+                    let mut extra_map = Map::new();
+                    extra_map.insert("mode".to_owned(), Value::String(mode.to_owned()));
+                    extra_map.insert(
+                        "xPaddingBytes".to_owned(),
+                        Value::String(vless_cfg.xhttp.padding_bytes.clone()),
+                    );
+                    extra_map.insert("xmux".to_owned(), xmux_val.clone());
+                    let extra_json = serde_json::to_string(&Value::Object(extra_map))?;
 
-                let fields = [
-                    ("encryption", "none".to_owned()),
-                    ("fp", vless_cfg.fingerprint.clone()),
-                    ("host", xhttp_host.to_owned()),
-                    ("path", xhttp_path.clone()),
-                    ("pbk", vless.public_key()?),
-                    ("security", "reality".to_owned()),
-                    ("sid", vless.short_id.clone()),
-                    ("sni", sni.clone()),
-                    ("spx", user.vless.spider_x.clone()),
-                    ("support-x25519mlkem768", mlkem.to_owned()),
-                    ("type", "xhttp".to_owned()),
-                    ("x_padding_bytes", vless_cfg.xhttp.padding_bytes.clone()),
-                    ("mode", mode.to_owned()),
-                    ("extra", extra_json),
-                ];
-                let mode_label = if mode == "stream-up" {
-                    "VLESS-Stream"
-                } else {
-                    "VLESS-Packet"
-                };
-                let fragment = sanitize_fragment(&format!("{} {mode_label}", server.label))?;
-                let query = encode_query(&fields, b"");
-                links.push(format!(
-                    "vless://{}@{}?{}#{}",
-                    quote_strict(user.vless.uuid.as_str()),
-                    vless_authority,
-                    query,
-                    fragment
-                ));
+                    let fields = [
+                        ("encryption", "none".to_owned()),
+                        ("fp", vless_cfg.fingerprint.clone()),
+                        ("host", xhttp_host.to_owned()),
+                        ("path", xhttp_path.clone()),
+                        ("pbk", vless.public_key()?),
+                        ("security", "reality".to_owned()),
+                        ("sid", vless.short_id.clone()),
+                        ("sni", sni.clone()),
+                        ("spx", user.vless.spider_x.clone()),
+                        ("support-x25519mlkem768", mlkem.to_owned()),
+                        ("type", "xhttp".to_owned()),
+                        ("x_padding_bytes", vless_cfg.xhttp.padding_bytes.clone()),
+                        ("mode", mode.to_owned()),
+                        ("extra", extra_json),
+                    ];
+                    let mode_label = if mode == "stream-up" {
+                        "VLESS-Stream"
+                    } else {
+                        "VLESS-Packet"
+                    };
+                    let fragment = sanitize_fragment(&format!("{label} {mode_label}"))?;
+                    let query = encode_query(&fields, b"");
+                    links.push(format!(
+                        "vless://{}@{}?{}#{}",
+                        quote_strict(uuid.as_str()),
+                        vless_authority,
+                        query,
+                        fragment
+                    ));
+                }
             }
         }
 
         // Only the UDP destination changes on a relay. TLS and Salamander terminate at the exit.
-        let direct =
-            eff.has_hysteria2
-                .then_some((eff.hysteria2_port, server, server.label.clone()));
-        let relays = state
-            .hysteria2_relays(server)
-            .map(|(port, exit, _)| (port, exit, format!("{} → {}", server.label, exit.label)));
-        for (port, exit, label) in direct.into_iter().chain(relays) {
+        let direct = eff.has_hysteria2.then(|| {
+            (
+                eff.hysteria2_port,
+                server,
+                user.hysteria2.auth.clone(),
+                server.label.clone(),
+            )
+        });
+        let warp = (eff.has_hysteria2 && eff.has_warp).then(|| {
+            (
+                eff.hysteria2_port,
+                server,
+                user.warp_hysteria2_auth(),
+                format!("{} → WARP", server.label),
+            )
+        });
+        let relays = state.hysteria2_relays(server).map(|(port, exit, _)| {
+            (
+                port,
+                exit,
+                user.hysteria2.auth.clone(),
+                format!("{} → {}", server.label, exit.label),
+            )
+        });
+        for (port, exit, auth, label) in direct.into_iter().chain(warp).chain(relays) {
             let hyst = &exit
                 .vpn
                 .as_ref()
@@ -210,7 +234,7 @@ pub fn render_subscription_lines_for_server(
             ];
             let mut hyst_url = format!(
                 "hysteria2://{}@{}?{}",
-                quote_strict(user.hysteria2.auth.as_str()),
+                quote_strict(auth.as_str()),
                 hyst_authority,
                 encode_query(&hyst_fields, b"")
             );

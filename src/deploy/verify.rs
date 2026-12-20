@@ -515,6 +515,20 @@ pub fn build_ssh_probe_script(state: &State, server: &Server) -> String {
         );
     }
 
+    if eff.has_warp
+        && let Some(warp) = server.vpn.as_ref().and_then(|v| v.warp.as_ref())
+    {
+        let endpoint_q = shell_single_quote(&format!("\"endpoint\": \"{}\"", warp.endpoint));
+        let _ = writeln!(
+            script,
+            "if [ -f /etc/kinveil/xray.json ] && \
+             grep -Fq '\"tag\": \"warp\"' /etc/kinveil/xray.json && \
+             grep -Fq '\"protocol\": \"wireguard\"' /etc/kinveil/xray.json && \
+             grep -Fq {endpoint_q} /etc/kinveil/xray.json; \
+             then echo 'WARP ok'; else echo 'WARP fail'; fi"
+        );
+    }
+
     if eff.has_vless
         && let (Some((sni, _)), Some((target, _))) = (&eff.vless_sni, &eff.vless_target)
     {
@@ -559,6 +573,11 @@ pub fn parse_ssh_probe_output(server_id: &str, stdout: &str) -> CheckRow {
             ["RELAY", port, "fail"] => failures.push(format!(
                 "{port}/udp Hysteria2 relay rules or IPv4 forwarding missing"
             )),
+            ["WARP", "ok"] => ok_items.push("warp(wireguard)".to_owned()),
+            ["WARP", "fail"] => {
+                failures
+                    .push("WARP WireGuard outbound missing in /etc/kinveil/xray.json".to_owned());
+            }
             ["UDP", port, proto, "ok"] => ok_items.push(format!("{port}/udp({proto})")),
             ["UDP", port, proto, "fail"] => {
                 failures.push(format!("{port}/udp({proto}) not listening"));

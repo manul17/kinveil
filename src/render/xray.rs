@@ -57,6 +57,7 @@ pub fn render_xray_config(
     let hyst_cfg = &state.settings().hysteria2;
 
     let mut inbounds = Vec::new();
+    let mut warp_users: Vec<String> = Vec::new();
     if eff.has_vless {
         let (sni, _) = eff
             .vless_sni
@@ -69,16 +70,22 @@ pub fn render_xray_config(
         let (xhttp_path, _) = eff.vless_xhttp_path.as_ref().ok_or_else(|| {
             anyhow::anyhow!("server {} lacks effective VLESS XHTTP path", server.id)
         })?;
-        let vless_clients: Vec<serde_json::Value> = state
-            .enabled_users_by_uid()
-            .into_iter()
-            .map(|(_name, p)| {
-                json!({
-                    "id": p.vless.uuid.as_str(),
-                    "email": format!("uid-{}:vless", p.uid)
-                })
-            })
-            .collect();
+        let mut vless_clients: Vec<serde_json::Value> = Vec::new();
+        for (_name, p) in state.enabled_users_by_uid() {
+            vless_clients.push(json!({
+                "id": p.vless.uuid.as_str(),
+                "email": format!("uid-{}:vless", p.uid)
+            }));
+            if eff.has_warp {
+                let email = format!("uid-{}:vless:warp", p.uid);
+                let warp_uuid = p.warp_vless_uuid();
+                vless_clients.push(json!({
+                    "id": warp_uuid.as_str(),
+                    "email": email
+                }));
+                warp_users.push(email);
+            }
+        }
         let xhttp_mode = match (eff.has_vless_stream, eff.has_vless_packet) {
             (true, true) => "auto",
             (true, false) => "stream-up",
@@ -134,16 +141,22 @@ pub fn render_xray_config(
     }
 
     if eff.has_hysteria2 {
-        let hyst_clients: Vec<serde_json::Value> = state
-            .enabled_users_by_uid()
-            .into_iter()
-            .map(|(_name, p)| {
-                json!({
-                    "auth": p.hysteria2.auth.as_str(),
-                    "email": format!("uid-{}:hysteria2", p.uid)
-                })
-            })
-            .collect();
+        let mut hyst_clients: Vec<serde_json::Value> = Vec::new();
+        for (_name, p) in state.enabled_users_by_uid() {
+            hyst_clients.push(json!({
+                "auth": p.hysteria2.auth.as_str(),
+                "email": format!("uid-{}:hysteria2", p.uid)
+            }));
+            if eff.has_warp {
+                let email = format!("uid-{}:hysteria2:warp", p.uid);
+                let warp_auth = p.warp_hysteria2_auth();
+                hyst_clients.push(json!({
+                    "auth": warp_auth.as_str(),
+                    "email": email
+                }));
+                warp_users.push(email);
+            }
+        }
 
         inbounds.push(json!({
             "tag": "hysteria2",
@@ -287,6 +300,13 @@ pub fn render_xray_config(
         "ip": blocked_ips,
         "outboundTag": "block"
     }));
+    if eff.has_warp && !warp_users.is_empty() {
+        rules.push(json!({
+            "type": "field",
+            "user": warp_users,
+            "outboundTag": "warp"
+        }));
+    }
 
     let mut doc = serde_json::Map::new();
     if eff.has_traffic {
@@ -313,21 +333,63 @@ pub fn render_xray_config(
             "loglevel": "warning"
         }),
     );
-    doc.insert(
-        "outbounds".to_owned(),
-        json!([
-            {
-                "tag": "direct",
-                "protocol": "freedom",
-                "streamSettings": {
-                    "sockopt": {
-                        "domainStrategy": "UseIP"
-                    }
+    let mut outbounds = vec![
+        json!({
+            "tag": "direct",
+            "protocol": "freedom",
+            "streamSettings": {
+                "sockopt": {
+                    "domainStrategy": "UseIP"
                 }
-            },
-            { "tag": "block", "protocol": "blackhole" }
-        ]),
-    );
+            }
+        }),
+        json!({ "tag": "block", "protocol": "blackhole" }),
+    ];
+    if eff.has_warp {
+        let warp = vpn
+            .warp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("server {} lacks warp configuration", server.id))?;
+        let mut addresses = vec![format!("{}/32", warp.ipv4)];
+        let mut allowed_ips = vec!["0.0.0.0/0"];
+        if let Some(ip6) = warp.ipv6 {
+            addresses.push(format!("{ip6}/128"));
+            allowed_ips.push("::/0");
+        }
+        let mut wg_settings = serde_json::Map::new();
+        wg_settings.insert("secretKey".to_owned(), json!(warp.private_key));
+        wg_settings.insert("address".to_owned(), json!(addresses));
+        wg_settings.insert(
+            "peers".to_owned(),
+            json!([{
+                "publicKey": warp.peer_public_key,
+                "endpoint": warp.endpoint,
+                "allowedIPs": allowed_ips
+            }]),
+        );
+        wg_settings.insert("mtu".to_owned(), json!(warp.mtu));
+        wg_settings.insert("reserved".to_owned(), json!(warp.reserved));
+        wg_settings.insert("noKernelTun".to_owned(), json!(true));
+        if warp.ipv6.is_none() {
+            wg_settings.insert("remoteDNS".to_owned(), json!(["1.1.1.1", "1.0.0.1"]));
+        }
+        let peer_domain_strategy = if server.public_ipv6.is_some() {
+            "UseIPv4v6"
+        } else {
+            "UseIPv4"
+        };
+        outbounds.push(json!({
+            "tag": "warp",
+            "protocol": "wireguard",
+            "settings": serde_json::Value::Object(wg_settings),
+            "streamSettings": {
+                "sockopt": {
+                    "domainStrategy": peer_domain_strategy
+                }
+            }
+        }));
+    }
+    doc.insert("outbounds".to_owned(), json!(outbounds));
     if eff.has_traffic {
         doc.insert(
             "policy".to_owned(),
@@ -341,10 +403,17 @@ pub fn render_xray_config(
             }),
         );
     }
+    // With a user-based WARP route after IP block rules, IPOnDemand ensures domain targets are
+    // resolved and checked against geoip/CIDR/SSRF block rules before matching the WARP user rule.
+    let routing_strategy = if eff.has_warp {
+        "IPOnDemand"
+    } else {
+        "IPIfNonMatch"
+    };
     doc.insert(
         "routing".to_owned(),
         json!({
-            "domainStrategy": "IPIfNonMatch",
+            "domainStrategy": routing_strategy,
             "rules": rules
         }),
     );

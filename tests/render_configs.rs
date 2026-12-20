@@ -9,7 +9,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::{fake_artifacts, multi_server_state, unpack_tar_gz};
 use serde_json::Value;
 
-use kinveil::crypto::base64_key_to_hex;
+use kinveil::crypto::{base64_key_to_hex, generate_x25519_awg_private_key};
 use kinveil::deploy::remote::{
     BundleOptions, build_disabled_server_bundle, build_server_bundle, remote_stage_and_exec_cmd,
 };
@@ -23,8 +23,278 @@ use kinveil::render::subscriptions::{
     SubVariant, render_subscription_body, render_subscription_lines_for_server,
 };
 use kinveil::render::xray::{render_systemd_unit as render_xray_unit, render_xray_config};
-use kinveil::state::{AdminSshKey, VpnProtocol};
+use kinveil::state::{AdminSshKey, ServerWarp, VpnProtocol};
 use kinveil::validate::validate_state;
+
+#[test]
+fn warp_xray_outbound_and_same_port_profiles_render_for_hysteria2_and_vless() {
+    let mut state = multi_server_state();
+    // srv1 has IPv6; srv2 is IPv4-only and Hysteria2-only (mirrors Moldova node topology).
+    state.servers[1].vpn.as_mut().unwrap().protocols =
+        Some(BTreeSet::from([VpnProtocol::Hysteria2]));
+    let warp_priv_1 = generate_x25519_awg_private_key();
+    let warp_priv_2 = generate_x25519_awg_private_key();
+    state.servers[0].vpn.as_mut().unwrap().warp = Some(ServerWarp {
+        enabled: true,
+        private_key: warp_priv_1.clone(),
+        peer_public_key: ServerWarp::DEFAULT_PEER_PUBLIC_KEY.to_owned(),
+        endpoint: "engage.cloudflareclient.com:2408".to_owned(),
+        ipv4: "172.16.0.2".parse().unwrap(),
+        ipv6: Some("2606:4700:110:8bd5::2".parse().unwrap()),
+        reserved: [12, 34, 56],
+        mtu: 1280,
+    });
+    state.servers[1].vpn.as_mut().unwrap().warp = Some(ServerWarp {
+        enabled: true,
+        private_key: warp_priv_2.clone(),
+        peer_public_key: ServerWarp::DEFAULT_PEER_PUBLIC_KEY.to_owned(),
+        endpoint: "162.159.192.1:2408".to_owned(),
+        ipv4: "172.16.0.2".parse().unwrap(),
+        ipv6: None,
+        reserved: [91, 136, 82],
+        mtu: 1280,
+    });
+    validate_state(&state).unwrap();
+
+    let empty = ResolvedFirewallLists::default();
+    let srv1 = &state.servers[0];
+    let srv2 = &state.servers[1];
+    let alice = state.user("alice").unwrap();
+    let warp_auth = alice.warp_hysteria2_auth();
+    let warp_uuid = alice.warp_vless_uuid();
+    assert_ne!(warp_auth.as_str(), alice.hysteria2.auth.as_str());
+    assert_ne!(warp_uuid.as_str(), alice.vless.uuid.as_str());
+
+    // 1. Dual-stack server with VLESS + Hysteria2 + WARP
+    let xray1: Value =
+        serde_json::from_str(&render_xray_config(&state, srv1, &empty).unwrap()).unwrap();
+    assert_eq!(xray1["routing"]["domainStrategy"], "IPOnDemand");
+    let rules1 = xray1["routing"]["rules"].as_array().unwrap();
+    let last_rule1 = rules1.last().unwrap();
+    assert_eq!(last_rule1["outboundTag"], "warp");
+    let warp_users1 = last_rule1["user"].as_array().unwrap();
+    assert!(warp_users1.iter().any(|u| u == "uid-1:vless:warp"));
+    assert!(warp_users1.iter().any(|u| u == "uid-1:hysteria2:warp"));
+    // Block rules must appear before the WARP user rule so WARP cannot bypass egress blocks/SSRF.
+    assert!(
+        rules1[..rules1.len() - 1]
+            .iter()
+            .any(|r| r["outboundTag"] == "block")
+    );
+    let warp_out1 = xray1["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "warp")
+        .unwrap();
+    assert_eq!(warp_out1["protocol"], "wireguard");
+    assert_eq!(warp_out1["settings"]["secretKey"], warp_priv_1.as_str());
+    assert_eq!(warp_out1["settings"]["noKernelTun"], true);
+    assert_eq!(warp_out1["settings"]["mtu"], 1280);
+    assert_eq!(
+        warp_out1["settings"]["reserved"],
+        serde_json::json!([12, 34, 56])
+    );
+    assert_eq!(
+        warp_out1["settings"]["address"],
+        serde_json::json!(["172.16.0.2/32", "2606:4700:110:8bd5::2/128"])
+    );
+    assert_eq!(
+        warp_out1["settings"]["peers"][0]["allowedIPs"],
+        serde_json::json!(["0.0.0.0/0", "::/0"])
+    );
+    assert_eq!(
+        warp_out1["streamSettings"]["sockopt"]["domainStrategy"],
+        "UseIPv4v6"
+    );
+
+    // 2. IPv4-only, Hysteria2-only server with IPv4-only WARP
+    let xray2: Value =
+        serde_json::from_str(&render_xray_config(&state, srv2, &empty).unwrap()).unwrap();
+    let warp_out2 = xray2["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "warp")
+        .unwrap();
+    assert_eq!(
+        warp_out2["settings"]["address"],
+        serde_json::json!(["172.16.0.2/32"])
+    );
+    assert_eq!(
+        warp_out2["settings"]["peers"][0]["allowedIPs"],
+        serde_json::json!(["0.0.0.0/0"])
+    );
+    assert_eq!(
+        warp_out2["settings"]["remoteDNS"],
+        serde_json::json!(["1.1.1.1", "1.0.0.1"])
+    );
+    assert_eq!(
+        warp_out2["streamSettings"]["sockopt"]["domainStrategy"],
+        "UseIPv4"
+    );
+    let hyst_clients2 = xray2["inbounds"][0]["settings"]["clients"]
+        .as_array()
+        .unwrap();
+    assert!(
+        hyst_clients2
+            .iter()
+            .any(|c| c["email"] == "uid-1:hysteria2" && c["auth"] == alice.hysteria2.auth.as_str())
+    );
+    assert!(
+        hyst_clients2
+            .iter()
+            .any(|c| c["email"] == "uid-1:hysteria2:warp" && c["auth"] == warp_auth.as_str())
+    );
+
+    // 3. Subscriptions render direct and same-port WARP profiles for both Happ and Throne.
+    for variant in [SubVariant::Happ, SubVariant::Throne] {
+        let srv2_links =
+            render_subscription_lines_for_server(&state, "alice", alice, variant, Some("srv2"))
+                .unwrap();
+        assert_eq!(srv2_links.len(), 2);
+        assert!(srv2_links[0].starts_with(&format!(
+            "hysteria2://{}@198.51.100.11:10444?",
+            alice.hysteria2.auth.as_str()
+        )));
+        assert!(srv2_links[1].starts_with(&format!(
+            "hysteria2://{}@198.51.100.11:10444?",
+            warp_auth.as_str()
+        )));
+        assert!(srv2_links[1].ends_with("#FI%20Helsinki%20%E2%86%92%20WARP%20Hysteria2"));
+        if variant == SubVariant::Throne {
+            assert!(srv2_links[1].contains("&insecure=0&tls_certificate_public_key_sha256="));
+        }
+
+        let srv1_links =
+            render_subscription_lines_for_server(&state, "alice", alice, variant, Some("srv1"))
+                .unwrap();
+        assert!(srv1_links.iter().any(|l| {
+            l.starts_with(&format!(
+                "vless://{}@198.51.100.10:8443?",
+                warp_uuid.as_str()
+            )) && l.ends_with("#DE%20Frankfurt%20%E2%86%92%20WARP%20VLESS-Stream")
+        }));
+        assert!(srv1_links.iter().any(|l| {
+            l.starts_with(&format!(
+                "vless://{}@198.51.100.10:8443?",
+                warp_uuid.as_str()
+            )) && l.ends_with("#DE%20Frankfurt%20%E2%86%92%20WARP%20VLESS-Packet")
+        }));
+        assert!(srv1_links.iter().any(|l| {
+            l.starts_with(&format!(
+                "hysteria2://{}@198.51.100.10:443?",
+                warp_auth.as_str()
+            )) && l.ends_with("#DE%20Frankfurt%20%E2%86%92%20WARP%20Hysteria2")
+        }));
+    }
+
+    // 4. SSH check probe verifies WARP outbound in xray.json.
+    let probe = build_ssh_probe_script(&state, srv2);
+    assert!(probe.contains("\"tag\": \"warp\""));
+    assert!(probe.contains("162.159.192.1:2408"));
+    assert!(probe.contains("WARP ok"));
+    assert!(parse_ssh_probe_output("srv2", "WARP ok").ok);
+    assert!(!parse_ssh_probe_output("srv2", "NFT ok\nWARP fail").ok);
+
+    // 5. Disabling WARP retains credentials in state but omits outbound, clients, and profiles.
+    state.servers[1]
+        .vpn
+        .as_mut()
+        .unwrap()
+        .warp
+        .as_mut()
+        .unwrap()
+        .enabled = false;
+    validate_state(&state).unwrap();
+    let xray2_off: Value =
+        serde_json::from_str(&render_xray_config(&state, &state.servers[1], &empty).unwrap())
+            .unwrap();
+    assert_eq!(xray2_off["routing"]["domainStrategy"], "IPIfNonMatch");
+    assert!(
+        !xray2_off["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "warp")
+    );
+    let srv2_links_off = render_subscription_lines_for_server(
+        &state,
+        "alice",
+        state.user("alice").unwrap(),
+        SubVariant::Happ,
+        Some("srv2"),
+    )
+    .unwrap();
+    assert_eq!(srv2_links_off.len(), 1);
+}
+
+#[test]
+fn warp_validation_rejects_bad_endpoints_mtu_keys_and_non_xray_servers() {
+    let valid_warp = || ServerWarp {
+        enabled: true,
+        private_key: generate_x25519_awg_private_key(),
+        peer_public_key: ServerWarp::DEFAULT_PEER_PUBLIC_KEY.to_owned(),
+        endpoint: "162.159.192.1:2408".to_owned(),
+        ipv4: "172.16.0.2".parse().unwrap(),
+        ipv6: Some("2606:4700:110::2".parse().unwrap()),
+        reserved: [1, 2, 3],
+        mtu: 1280,
+    };
+
+    // Active WARP requires Xray (vless or hysteria2).
+    let mut no_xray = multi_server_state();
+    no_xray.servers[1].vpn.as_mut().unwrap().protocols =
+        Some(BTreeSet::from([VpnProtocol::AmneziaWg]));
+    no_xray.servers[1].vpn.as_mut().unwrap().warp = Some(valid_warp());
+    assert!(validate_state(&no_xray).is_err());
+
+    // Disabled WARP is allowed even when Xray is turned off.
+    no_xray.servers[1]
+        .vpn
+        .as_mut()
+        .unwrap()
+        .warp
+        .as_mut()
+        .unwrap()
+        .enabled = false;
+    validate_state(&no_xray).unwrap();
+
+    // Bad endpoints (loopback, private, IMDS, managed server IP, subscription domain).
+    for bad_ep in [
+        "127.0.0.1:2408",
+        "10.0.0.1:2408",
+        "169.254.169.254:2408",
+        "198.51.100.10:2408",
+        "sub.example.com:2408",
+        "162.159.192.1:0",
+    ] {
+        let mut st = multi_server_state();
+        let mut w = valid_warp();
+        w.endpoint = bad_ep.to_owned();
+        st.servers[1].vpn.as_mut().unwrap().warp = Some(w);
+        assert!(validate_state(&st).is_err(), "endpoint {bad_ep} must fail");
+    }
+
+    // Bad MTU, loopback tunnel IP, bad key, peer == own key.
+    let mut bad_mtu = multi_server_state();
+    let mut w = valid_warp();
+    w.mtu = 1200;
+    bad_mtu.servers[1].vpn.as_mut().unwrap().warp = Some(w);
+    assert!(validate_state(&bad_mtu).is_err());
+
+    let mut bad_ip = multi_server_state();
+    let mut w = valid_warp();
+    w.ipv4 = "127.0.0.1".parse().unwrap();
+    bad_ip.servers[1].vpn.as_mut().unwrap().warp = Some(w);
+    assert!(validate_state(&bad_ip).is_err());
+
+    let mut same_key = multi_server_state();
+    let mut w = valid_warp();
+    w.peer_public_key = w.public_key().unwrap();
+    same_key.servers[1].vpn.as_mut().unwrap().warp = Some(w);
+    assert!(validate_state(&same_key).is_err());
+}
 
 #[test]
 fn hysteria2_relay_keeps_exit_credentials_and_only_forwards_its_udp_port() {
