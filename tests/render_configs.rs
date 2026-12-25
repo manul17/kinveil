@@ -111,6 +111,10 @@ fn warp_xray_outbound_and_same_port_profiles_render_for_hysteria2_and_vless() {
     // 2. IPv4-only, Hysteria2-only server with IPv4-only WARP
     let xray2: Value =
         serde_json::from_str(&render_xray_config(&state, srv2, &empty).unwrap()).unwrap();
+    assert_eq!(
+        xray2["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+        "UseIPv4"
+    );
     let warp_out2 = xray2["outbounds"]
         .as_array()
         .unwrap()

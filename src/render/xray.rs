@@ -333,13 +333,18 @@ pub fn render_xray_config(
             "loglevel": "warning"
         }),
     );
+    let direct_domain_strategy = if server.public_ipv6.is_some() {
+        "UseIP"
+    } else {
+        "UseIPv4"
+    };
     let mut outbounds = vec![
         json!({
             "tag": "direct",
             "protocol": "freedom",
             "streamSettings": {
                 "sockopt": {
-                    "domainStrategy": "UseIP"
+                    "domainStrategy": direct_domain_strategy
                 }
             }
         }),

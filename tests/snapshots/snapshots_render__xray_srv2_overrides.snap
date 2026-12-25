@@ -132,7 +132,7 @@ expression: "render_xray_config(&state, srv2, &empty_lists).unwrap()"
       "protocol": "freedom",
       "streamSettings": {
         "sockopt": {
-          "domainStrategy": "UseIP"
+          "domainStrategy": "UseIPv4"
         }
       },
       "tag": "direct"
